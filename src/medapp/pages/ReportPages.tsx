@@ -314,6 +314,7 @@ function StockReport() {
         const after = mine.filter((m) => m.at >= toTs).reduce((s, m) => s + m.change, 0)
         const closing = p.stock - after
         const within = mine.filter((m) => m.at >= fromTs && m.at < toTs)
+        const receivedQ = within.filter((m) => m.reason === 'transfer' && m.change > 0).reduce((s, m) => s + m.change, 0)
         const inQ = within.filter((m) => m.change > 0).reduce((s, m) => s + m.change, 0)
         const outQ = -within.filter((m) => m.change < 0).reduce((s, m) => s + m.change, 0)
         return {
@@ -321,17 +322,19 @@ function StockReport() {
           code: p.sku,
           loc: d.location,
           open: String(closing - inQ + outQ),
-          in: String(inQ),
+          in: String(inQ - receivedQ),
+          received: String(receivedQ),
           out: String(outQ),
           close: String(closing),
           rate: amt(p.cost),
           value: amt(closing * p.cost),
         }
       })
-      const cols = [C('name', 'Product Name', 240), C('code', 'Product Code', 100), C('loc', 'Location', 110), C('open', 'Opening', 70, 'right'), C('in', 'Receipts', 70, 'right'), C('out', 'Issues', 70, 'right'), C('close', 'Closing', 70, 'right'), ...(values ? [C('rate', 'Rate', 80, 'right'), C('value', 'Value', 100, 'right')] : [])]
+      const cols = [C('name', 'Product Name', 240), C('code', 'Product Code', 100), C('loc', 'Location', 110), C('open', 'Opening', 70, 'right'), C('in', 'Receipts', 70, 'right'), C('received', 'Received', 70, 'right'), C('out', 'Issues', 70, 'right'), C('close', 'Closing', 70, 'right'), ...(values ? [C('rate', 'Rate', 80, 'right'), C('value', 'Value', 100, 'right')] : [])]
       if (opt('summary') || opt('groupTotal')) {
         const totalClose = rows.reduce((s, r) => s + Number(r.close), 0)
-        rows.push({ name: 'TOTAL', code: '', loc: '', open: '', in: '', out: '', close: String(totalClose), rate: '', value: amt(list.reduce((s, p) => s + p.stock * p.cost, 0)) })
+        const totalReceived = rows.reduce((s, r) => s + Number(r.received), 0)
+        rows.push({ name: 'TOTAL', code: '', loc: '', open: '', in: '', received: String(totalReceived), out: '', close: String(totalClose), rate: '', value: amt(list.reduce((s, p) => s + p.stock * p.cost, 0)) })
       }
       setRes({ title: 'Stock Statement', cols, rows })
     } else if (kind === 'issue') {
