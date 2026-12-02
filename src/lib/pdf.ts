@@ -1,7 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import pdfjsWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.mjs?url'
-import { parseInvoiceText, type ParsedInvoice, type TextItem } from './invoiceParse'
+import { parseInvoiceText, parseOrderText, type ParsedInvoice, type TextItem } from './invoiceParse'
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorkerUrl
 
@@ -23,6 +23,11 @@ export async function pdfText(file: File): Promise<TextItem[][]> {
 /** Read a supplier invoice / proforma / sales order PDF. */
 export async function readInvoicePdf(file: File): Promise<ParsedInvoice> {
   return parseInvoiceText(await pdfText(file))
+}
+
+/** Read item descriptions and quantities from an order document PDF. */
+export async function readOrderPdf(file: File): Promise<ParsedInvoice> {
+  return parseOrderText(await pdfText(file))
 }
 
 export interface ParsedMedicine {

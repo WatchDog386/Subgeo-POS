@@ -46,7 +46,7 @@ const within = (a: number, b: number) => Math.abs(a - b) <= Math.max(1, b * 0.02
 const DOC_LABEL = /^(PI\s*#|Invoice\s*(?:No\.?|#)|Order\s*(?:No\.?|#)|Proforma\s*(?:No\.?|#)|Our\s*(?:Reference|Ref\.?))/i
 const DATE_LABEL = /^(Quotation Date|Invoice Date|Order Date|Date)\b/i
 const SUB_LABEL = /^Sub\s*total\b/i
-const TOTAL_LABEL = /^(Total Amount|Grand Total|Total(?:\s*\(Incl[^)]*\))?)/i
+const TOTAL_LABEL = /^(?:Grand\s*Total|Total(?:\s+(?:Invoice\s+Amount|Amount)|\s*\(Incl[^)]*\))?)/i
 const VAT_LABEL = /^(VAT|Tax)\b/i
 
 /** Group text items into rows: items whose heights differ by ≤ tolerance share a row. */
@@ -123,7 +123,9 @@ const after = (rs: TextItem[][], rIdx: number, label: RegExp, below: boolean): s
     }
     if (!below) continue
     for (let k = rIdx + 1; k < Math.min(rIdx + 3, rs.length); k++) {
-      const under = rs[k].filter((c) => /\d/.test(c.str.trim()) && Math.abs(c.x - row[i].x) <= 40)
+      // Some invoice templates put the value in a separate right-hand column
+      // about 60 points from its label (e.g. "Invoice No." → 548771).
+      const under = rs[k].filter((c) => /\d/.test(c.str.trim()) && Math.abs(c.x - row[i].x) <= 100)
       if (under.length) return under[under.length - 1].str.trim()
     }
   }
@@ -136,6 +138,27 @@ export function parseInvoiceText(pages: TextItem[][]): ParsedInvoice {
   const res: ParsedInvoice = { lines, linesTotal: 0, pages: pages.length }
   /** The printed "Total (Excl)" — the item amounts may be print-inclusively. */
   let excl: number | undefined
+  let vatTotal = 0
+  let sawVat = false
+  /** Find a printed money value to the right of a summary label. */
+  const amountAfter = (rs: TextItem[][], rIdx: number, label: RegExp): number | undefined => {
+    const row = rs[rIdx]
+    for (let i = 0; i < row.length; i++) {
+      const cell = row[i].str.trim()
+      if (!label.test(cell)) continue
+      const own = money(cell.replace(label, '').replace(/^[\s:#.-]+/, '').trim())
+      if (own !== undefined) return own
+      const nearby = rs
+        .map((candidate, index) => ({ candidate, distance: Math.abs(candidate[0].y - row[i].y), index }))
+        .filter((x) => x.distance <= 8)
+        .sort((a, b) => a.distance - b.distance)
+      for (const { candidate } of nearby) {
+        const values = candidate.filter((c) => c.x > row[i].x + 40).map((c) => money(c.str)).filter((v): v is number => v !== undefined)
+        if (values.length) return values[values.length - 1]
+      }
+    }
+    return undefined
+  }
   pages.forEach((items, p) => {
     const rs = rows(items)
     if (p === 0 && rs.length) {
@@ -168,19 +191,23 @@ export function parseInvoiceText(pages: TextItem[][]): ParsedInvoice {
         const v = r.map((c) => money(c.str)).filter((x): x is number => x !== undefined).pop()
         if (v !== undefined) excl ??= v
       } else {
-        const sub = after(rs, rIdx, SUB_LABEL, false)
-        if (sub && money(sub) !== undefined) res.subtotal ??= money(sub)
-        const tot = after(rs, rIdx, TOTAL_LABEL, false)
-        if (tot && money(tot) !== undefined) res.total ??= money(tot)
+        const sub = amountAfter(rs, rIdx, SUB_LABEL)
+        if (sub !== undefined) res.subtotal ??= sub
+        const tot = amountAfter(rs, rIdx, TOTAL_LABEL)
+        if (tot !== undefined) res.total ??= tot
       }
       const vatCell = r.find((c) => VAT_LABEL.test(c.str.trim()))
       if (vatCell) {
-        const v = r.map((c) => money(c.str)).filter((x): x is number => x !== undefined).pop()
-        if (v !== undefined) res.vat ??= v
+        const v = amountAfter(rs, rIdx, VAT_LABEL)
+        if (v !== undefined) {
+          vatTotal += v
+          sawVat = true
+        }
       }
     }
   })
   res.linesTotal = Math.round(lines.reduce((s, l) => s + l.amount, 0) * 100) / 100
+  if (sawVat) res.vat = Math.round(vatTotal * 100) / 100
   // The item amounts can print with VAT in them: when the lines add up to the
   // printed grand total rather than the (Excl) figure, the grand total is what
   // the lines are checked against.
@@ -192,6 +219,79 @@ export function parseInvoiceText(pages: TextItem[][]): ParsedInvoice {
   )
     res.subtotal = res.total
   return res
+}
+
+const ORDER_QTY_HEADER = /^(?:qty|quantity|order\s*qty|qty\s*ordered|ordered\s*qty|order\s*quantity|units?)\.?$/i
+const ITEM_NAME_HEADER = /^(?:particulars?|description|items?(?:\s*(?:description|name))?|products?(?:\s*(?:description|name))?|medicine(?:\s*name)?)$/i
+const ITEM_CODE_HEADER = /^(?:item\s*(?:code|no)|product\s*code|sku|barcode|code)\.?$/i
+
+/**
+ * Parse an order document whose table has item names and quantities but no
+ * reliable price/amount columns. The review screen lets the buyer enter costs.
+ */
+export function parseOrderText(pages: TextItem[][]): ParsedInvoice {
+  const meta = parseInvoiceText(pages)
+  const lines: InvoiceLine[] = []
+  pages.forEach((items, pageIndex) => {
+    const rs = rows(items)
+    let headerIndex = -1
+    let qtyX: number | undefined
+    let nameX: number | undefined
+    let nameStartX: number | undefined
+    let codeX: number | undefined
+    for (let i = 0; i < rs.length; i++) {
+      const header = rs[i]
+      const qty = header.find((c) => ORDER_QTY_HEADER.test(c.str.trim()))
+      const name = header.find((c) => ITEM_NAME_HEADER.test(c.str.trim()))
+      if (!qty || !name) continue
+      headerIndex = i
+      qtyX = qty.x
+      nameX = name.x
+      codeX = header.find((c) => ITEM_CODE_HEADER.test(c.str.trim()))?.x
+      // Some PDFs center the "Particulars" heading well to the right of the
+      // actual descriptions. Keep room for that offset while excluding a
+      // leading serial-number column.
+      nameStartX = codeX === undefined ? Math.max(0, name.x - 75) : name.x - 8
+      break
+    }
+    if (headerIndex < 0 || qtyX === undefined || nameX === undefined || nameStartX === undefined) return
+    let last: { line: InvoiceLine; y: number; x: number } | undefined
+    for (let i = headerIndex + 1; i < rs.length; i++) {
+      const row = rs[i]
+      const qtyCell = row
+        .filter((c) => Math.abs(c.x - qtyX!) <= 38)
+        .map((c) => ({ c, value: money(c.str) }))
+        .filter((x): x is { c: TextItem; value: number } => x.value !== undefined && x.value > 0)
+        .sort((a, b) => Math.abs(a.c.x - qtyX!) - Math.abs(b.c.x - qtyX!))[0]
+      if (qtyCell) {
+        const nameCells = row.filter((c) => c.x >= nameStartX! && c.x < qtyX! - 8)
+        const codeCell = codeX === undefined
+          ? undefined
+          : row.filter((c) => Math.abs(c.x - codeX!) <= 38).find((c) => c.x < nameX! - 8)
+        let name = nameCells.map((c) => c.str.trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
+        if (/^\d{1,3}\.?$/.test(name)) name = ''
+        if (name && !/^(?:total|subtotal|vat|tax|remarks?)\b/i.test(name)) {
+          const line: InvoiceLine = {
+            code: codeCell?.str.trim(),
+            name,
+            qty: qtyCell.value,
+            unitPrice: 0,
+            amount: 0,
+            page: pageIndex + 1,
+          }
+          lines.push(line)
+          last = { line, y: row[0].y, x: nameCells[0].x }
+          continue
+        }
+      }
+      const texts = row.map((c) => c.str.trim()).filter(Boolean)
+      if (last && texts.length === 1 && !isMoney(texts[0]) && last.y - row[0].y > 0 && last.y - row[0].y < 14 && Math.abs(row[0].x - last.x) < 18) {
+        last.line.name = `${last.line.name} ${texts[0]}`
+        last.y = row[0].y
+      }
+    }
+  })
+  return { ...meta, lines, linesTotal: 0 }
 }
 
 /** "28/10/26" → "28-10-2026" (the app's date format). */

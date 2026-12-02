@@ -1025,11 +1025,14 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
           <FunnelIcon />
         </IBtn>
         {def.importInvoice && (
-          <span style={{ marginLeft: 24 }}>
-            <Btn onClick={upload.pick} disabled={upload.busy} title="Read a supplier invoice / proforma / sales order PDF and receive all its lines into stock">
+          <span style={{ marginLeft: 24, display: 'flex', gap: 6 }}>
+            <Btn onClick={upload.pick} disabled={upload.busy} title="Read a supplier invoice PDF and receive its lines into stock">
               {upload.busy ? 'Reading PDF…' : 'Upload Supplier Invoice (PDF)'}
             </Btn>
-            <Btn onClick={upload.pick} disabled={upload.busy} title="Upload a stock report XLS/XLSX exported from another chemist and receive its lines into stock">
+            <Btn onClick={upload.pickOrder} disabled={upload.busy} title="Read names and quantities from an order PDF; enter costs manually">
+              {upload.busy ? 'Reading PDF…' : 'Upload Order Document (PDF)'}
+            </Btn>
+            <Btn onClick={upload.pickStockReport} disabled={upload.busy} title="Upload a stock report XLS/XLSX exported from another chemist and receive its lines into stock">
               {upload.busy ? 'Reading CSV…' : 'Upload Stock Report (XLS/XLSX)'}
             </Btn>
           </span>

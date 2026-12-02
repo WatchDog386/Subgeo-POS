@@ -367,9 +367,12 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
           <RefreshGlyph />
         </IBtn>
         {!orig && (
-          <span style={{ marginLeft: 120 }}>
-            <Btn onClick={upload.pick} disabled={upload.busy} title="Read the supplier's PDF instead of typing it">
+          <span style={{ marginLeft: 120, display: 'flex', gap: 6 }}>
+            <Btn onClick={upload.pick} disabled={upload.busy} title="Read a supplier invoice PDF and fill its item costs">
               {upload.busy ? 'Reading PDF…' : 'Upload Supplier Invoice (PDF)'}
+            </Btn>
+            <Btn onClick={upload.pickOrder} disabled={upload.busy} title="Read item names and quantities from an order PDF; enter costs manually">
+              {upload.busy ? 'Reading PDF…' : 'Upload Order Document (PDF)'}
             </Btn>
           </span>
         )}

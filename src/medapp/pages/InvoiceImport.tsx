@@ -1,10 +1,8 @@
 // Pur/GRN (Direct Invoice) → "Upload Supplier Invoice (PDF)".
-// Reads every item line of a supplier's invoice / proforma / sales order,
-// matches each to a medicine already in stock (by item code, then name),
-// lets the buyer check it, then receives it in one go: stock up, cost
-// updated, new medicines created, and one MRN document filed with the PDF
-// attached and every line (synced to the server like any document).
-import { useEffect, useMemo, useRef, useState } from 'react'
+// Reads full item details from supplier invoices, or names and quantities from
+// order documents; matches lines to existing medicines, then lets the buyer
+// review costs before receiving stock and filing the PDF on an MRN document.
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db } from '../../db/db'
 import { logActivity } from '../../db/logs'
@@ -458,31 +456,44 @@ export async function receiveInvoice(input: {
 
 const MARKUP_KEY = 'medapp:import-markup'
 
-/** Pick the PDF or XLS/XLSX, read it, then show the review. */
+/** Pick a supplier invoice PDF, an order PDF, or a stock report spreadsheet. */
 export function useInvoiceUpload(onDone?: () => void) {
   const toast = useToast()
-  const input = useRef<HTMLInputElement | null>(null)
+  const invoiceInput = useRef<HTMLInputElement | null>(null)
+  const orderInput = useRef<HTMLInputElement | null>(null)
+  const stockInput = useRef<HTMLInputElement | null>(null)
   const [busy, setBusy] = useState(false)
-  const [review, setReview] = useState<{ file: { name: string; data: string }; inv: ParsedInvoice } | { file: { name: string; data: string }; stock: StockReportLine[] } | null>(null)
-  const pick = () => input.current?.click()
-  const onFile = async (f: File) => {
+  const [review, setReview] = useState<
+    | { kind: 'invoice' | 'order'; file: { name: string; data: string }; inv: ParsedInvoice }
+    | { kind: 'stock'; file: { name: string; data: string }; stock: StockReportLine[] }
+    | null
+  >(null)
+  const pick = () => invoiceInput.current?.click()
+  const pickOrder = () => orderInput.current?.click()
+  const pickStockReport = () => stockInput.current?.click()
+  const onFile = async (f: File, kind: 'invoice' | 'order' | 'stock') => {
     const isPdf = /\.pdf$/i.test(f.name) || f.type === 'application/pdf'
     const isXls = /\.(xls|xlsx)$/i.test(f.name) || f.type.includes('spreadsheet') || f.type.includes('excel')
-    if (!isPdf && !isXls) return toast('Choose a supplier invoice PDF or a stock report Excel (XLS/XLSX) file', 'error')
+    if (kind !== 'stock' && !isPdf) return toast('Choose a PDF document', 'error')
+    if (kind === 'stock' && !isXls) return toast('Choose a stock report Excel (XLS/XLSX) file', 'error')
     if (f.size > 10 * 1024 * 1024) return toast('File is too big (max 10 MB)', 'error')
     setBusy(true)
     try {
-      if (isPdf) {
-        const { readInvoicePdf } = await import('../../lib/pdf')
-        const inv = await readInvoicePdf(f)
-        if (!inv.lines.length) throw new Error('No item lines found. Is it a scanned photo? Only PDFs with selectable text can be read.')
+      if (kind !== 'stock') {
+        const { readInvoicePdf, readOrderPdf } = await import('../../lib/pdf')
+        const inv = kind === 'order' ? await readOrderPdf(f) : await readInvoicePdf(f)
+        if (!inv.lines.length) {
+          throw new Error(kind === 'order'
+            ? 'No item names and quantities found. The order PDF needs selectable text and a table with Description and Qty columns.'
+            : 'No item lines found. Is it a scanned photo? Only PDFs with selectable text can be read.')
+        }
         const data = await new Promise<string>((res, rej) => {
           const r = new FileReader()
           r.onload = () => res(r.result as string)
           r.onerror = () => rej(r.error)
           r.readAsDataURL(f)
         })
-        setReview({ file: { name: f.name, data }, inv })
+        setReview({ kind, file: { name: f.name, data }, inv })
       } else {
         const buffer = await new Promise<ArrayBuffer>((res, rej) => {
           const r = new FileReader()
@@ -493,7 +504,7 @@ export function useInvoiceUpload(onDone?: () => void) {
         const data = String.fromCharCode(...new Uint8Array(buffer))
         const stock = parseStockReportXls(data)
         if (!stock.length) throw new Error('No usable rows found. The Excel sheet needs a "Product Name" column at minimum.')
-        setReview({ file: { name: f.name, data }, stock })
+        setReview({ kind: 'stock', file: { name: f.name, data }, stock })
       }
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
@@ -501,23 +512,21 @@ export function useInvoiceUpload(onDone?: () => void) {
       setBusy(false)
     }
   }
+  const changed = (kind: 'invoice' | 'order' | 'stock') => (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0]
+    if (f) void onFile(f, kind)
+    e.target.value = ''
+  }
   const element = (
     <>
-      <input
-        ref={input}
-        type="file"
-        accept="application/pdf,.pdf,.xls,.xlsx"
-        style={{ display: 'none' }}
-        onChange={(e) => {
-          const f = e.target.files?.[0]
-          if (f) void onFile(f)
-          e.target.value = ''
-        }}
-      />
-      {review && 'inv' in review && (
+      <input ref={invoiceInput} type="file" accept="application/pdf,.pdf" style={{ display: 'none' }} onChange={changed('invoice')} />
+      <input ref={orderInput} type="file" accept="application/pdf,.pdf" style={{ display: 'none' }} onChange={changed('order')} />
+      <input ref={stockInput} type="file" accept=".xls,.xlsx,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" style={{ display: 'none' }} onChange={changed('stock')} />
+      {review && review.kind !== 'stock' && (
         <InvoiceReview
           inv={review.inv}
           file={review.file}
+          orderDocument={review.kind === 'order'}
           onClose={() => setReview(null)}
           onDone={() => {
             setReview(null)
@@ -525,7 +534,7 @@ export function useInvoiceUpload(onDone?: () => void) {
           }}
         />
       )}
-      {review && !('inv' in review) && (
+      {review?.kind === 'stock' && (
         <StockReportReview
           stock={review.stock}
           file={review.file}
@@ -538,10 +547,10 @@ export function useInvoiceUpload(onDone?: () => void) {
       )}
     </>
   )
-  return { pick, busy, element }
+  return { pick, pickOrder, pickStockReport, busy, element }
 }
 
-function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; file: { name: string; data: string }; onClose: () => void; onDone: () => void }) {
+function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: ParsedInvoice; file: { name: string; data: string }; orderDocument: boolean; onClose: () => void; onDone: () => void }) {
   const toast = useToast()
   const { user } = useSession()
   // undefined until loaded, so lines are matched against the real list.
@@ -587,7 +596,7 @@ function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; fil
         const p = matchProduct(products, l.code, l.name)
         const pk = packFor(p, l.name)
         const conv = pk.from !== 'medicine' && looksPerPack(p, Number(pk.perPack), l.unitPrice)
-        return { key: i, include: true, code: l.code ?? '', name: l.name.toUpperCase(), qty: String(l.qty), cost: l.unitPrice.toFixed(2), productId: p?.id, price: '', best: '', vat: p?.taxable ?? false, ...pk, convert: conv }
+        return { key: i, include: true, code: l.code ?? '', name: l.name.toUpperCase(), qty: String(l.qty), cost: orderDocument ? '' : l.unitPrice.toFixed(2), productId: p?.id, price: '', best: '', vat: p?.taxable ?? false, ...pk, convert: conv }
       }),
     )
   }
@@ -627,6 +636,7 @@ function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; fil
     for (const l of chosen) {
       const u = unitsOf(l)
       if (u.error) return toast(`${l.name}: ${u.error}`, 'error')
+      if (orderDocument && (!AMOUNT.test(l.cost.trim()) || toCents(l.cost) <= 0)) return toast(`${l.name}: enter its Pack Cost from the supplier invoice before receiving`, 'error')
       if (l.price.trim() && (!AMOUNT.test(l.price.trim()) || toCents(l.price) <= 0)) return toast(`${l.name}: Selling Price must be an amount above 0`, 'error')
       if (l.productId === undefined && priceOf(l) <= 0) return toast(`${l.name} is new: type its selling price (per ${l.sellBy === 1 ? 'piece' : `${l.sellBy} pcs`}), or a Markup % for all new medicines`, 'error')
       // Best Price: an amount (not %), above 0, and not above the selling price.
@@ -677,13 +687,13 @@ function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; fil
         invoiceNo,
         invoiceDate: invoiceDate(inv.date),
         // The whole invoice: its printed total (with VAT). Part of it: the cost of what was received.
-        totalCents: Math.round((chosen.length === list.length && inv.total !== undefined ? inv.total : linesSum) * 100),
+        totalCents: Math.round((chosen.length === list.length && !orderDocument && inv.total !== undefined ? inv.total : linesSum) * 100),
         expense: expenseV,
         receivedBy: user.name,
         userId: user.id,
         attachment: file,
       })
-      await logActivity('stock', `Supplier invoice received (${r.docNo})`, { detail: `${vendor} ${invoiceNo}: ${r.updated} medicine(s) topped up, ${r.added} new`, userId: user.id, userName: user.name })
+      await logActivity('stock', `${orderDocument ? 'Supplier order' : 'Supplier invoice'} received (${r.docNo})`, { detail: `${vendor} ${invoiceNo}: ${r.updated} medicine(s) topped up, ${r.added} new`, userId: user.id, userName: user.name })
       toast(`${r.docNo}: ${r.updated + r.added} medicine(s) received — ${r.updated} topped up, ${r.added} new`)
       onDone()
     } catch (e) {
@@ -698,7 +708,7 @@ function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; fil
   const small = (w: number, right = true): React.CSSProperties => ({ width: w, height: 19, fontSize: 11, textAlign: right ? 'right' : 'left', padding: '0 3px' })
   const bad = (on: boolean): React.CSSProperties => (on ? { borderColor: '#e57373', background: '#fff1f1' } : {})
   return (
-    <Dialog title={`Upload Supplier Invoice — ${file.name}`} onClose={onClose} width={1320} sizable="invoice-review">
+    <Dialog title={`Upload ${orderDocument ? 'Order Document' : 'Supplier Invoice'} — ${file.name}`} onClose={onClose} width={1320} sizable="invoice-review">
       <div style={{ display: 'flex', gap: 18, alignItems: 'center', flexWrap: 'wrap' }}>
         <Btn onClick={onClose} title="Back to Pur/GRN (Direct Invoice) without receiving">
           ◀ Back
@@ -708,7 +718,7 @@ function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; fil
           <input className="ma-input" style={{ width: 230 }} value={vendor} list="ma-imp-vendors" onChange={(e) => setVendor(e.target.value.toUpperCase())} placeholder="Supplier on the invoice" aria-label="Vendor Name" />
         </label>
         <label className="ma-label">
-          Invoice/Receipt <Input value={invoiceNo} onChange={setInvoiceNo} width={100} placeholder="Invoice / PI no." />
+          {orderDocument ? 'Order/Reference' : 'Invoice/Receipt'} <Input value={invoiceNo} onChange={setInvoiceNo} width={100} placeholder={orderDocument ? 'Order no.' : 'Invoice / PI no.'} />
         </label>
         <label className="ma-label">
           Expense A/c <Input value={expenseV} onChange={setExpense} width={170} placeholder="e.g. PURCHASES MEDICINE" />
@@ -726,11 +736,17 @@ function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; fil
         <span>
           <b>{list.length}</b> lines read from {inv.pages} page(s){inv.date ? ` · dated ${inv.date}` : ''}
         </span>
-        <span style={{ color: adds ? '#2e7d32' : '#c00', fontWeight: 'bold' }}>
-          {inv.subtotal === undefined ? `Lines total ${amt(Math.round(inv.linesTotal * 100))} (no subtotal printed to check against)` : adds ? `✓ Lines add up to the invoice subtotal ${amt(Math.round(inv.subtotal * 100))}` : `⚠ Lines total ${amt(Math.round(inv.linesTotal * 100))} but the invoice subtotal is ${amt(Math.round(inv.subtotal * 100))} — check for missed lines`}
-        </span>
-        {inv.vat !== undefined && <span>VAT {amt(Math.round(inv.vat * 100))}</span>}
-        {inv.total !== undefined && <span>Invoice total {amt(Math.round(inv.total * 100))}</span>}
+        {orderDocument ? (
+          <span style={{ color: '#8a5a00', fontWeight: 'bold' }}>Order documents may not include costs. Enter Pack Cost for every line you receive.</span>
+        ) : (
+          <>
+            <span style={{ color: adds ? '#2e7d32' : '#c00', fontWeight: 'bold' }}>
+              {inv.subtotal === undefined ? `Lines total ${amt(Math.round(inv.linesTotal * 100))} (no subtotal printed to check against)` : adds ? `✓ Lines add up to the invoice subtotal ${amt(Math.round(inv.subtotal * 100))}` : `⚠ Lines total ${amt(Math.round(inv.linesTotal * 100))} but the invoice subtotal is ${amt(Math.round(inv.subtotal * 100))} — check for missed lines`}
+            </span>
+            {inv.vat !== undefined && <span>VAT {amt(Math.round(inv.vat * 100))}</span>}
+            {inv.total !== undefined && <span>Invoice total {amt(Math.round(inv.total * 100))}</span>}
+          </>
+        )}
         <span style={{ marginLeft: 'auto' }}>
           Receiving <b>{chosen.length}</b>: {matchedCount} already in stock, <b style={{ color: newCount ? '#e65100' : undefined }}>{newCount} new</b> · cost {amt(Math.round(linesSum * 100))}
         </span>
@@ -742,7 +758,7 @@ function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; fil
         </Check>
         <ViewControls view={view} pdf={!!pdfUrl} />
         <span className="ma-label ma-note" style={{ fontSize: 10 }}>
-          Qty and Pack Cost are as on the invoice (packs / boxes). Check <b>Pcs/Pack</b> (read from the description where it says e.g. 100S, 10X10) and choose <b>Sell By</b>: each, a pair, or the whole pack. Stock goes up by <b>Units</b>; <b>Cost of 1</b> = Pack Cost ÷ units in a pack. Selling
+          {orderDocument ? <>Qty comes from the order. Enter the matching supplier invoice&apos;s <b>Pack Cost</b> for every line, then check <b>Pcs/Pack</b> and <b>Sell By</b>.</> : <>Qty and Pack Cost are as on the invoice (packs / boxes). Check <b>Pcs/Pack</b> (read from the description where it says e.g. 100S, 10X10) and choose <b>Sell By</b>: each, a pair, or the whole pack. Stock goes up by <b>Units</b>; <b>Cost of 1</b> = Pack Cost ÷ units in a pack. Selling</>}
           Price and <b>Best Price</b> (the lowest it may be sold for, KES) are per unit.
         </span>
       </div>
@@ -819,7 +835,7 @@ function InvoiceReview({ inv, file, onClose, onDone }: { inv: ParsedInvoice; fil
                     {u.error ? '✖' : u.units}
                   </td>
                   <td style={td}>
-                    <input className="ma-input" style={small(58)} value={l.cost} onChange={(e) => set(l.key, { cost: e.target.value })} aria-label={`Cost ${l.name}`} />
+                    <input className="ma-input" style={{ ...small(58), ...bad(orderDocument && l.include && !l.cost.trim()) }} value={l.cost} placeholder={orderDocument ? 'enter cost' : ''} onChange={(e) => set(l.key, { cost: e.target.value })} aria-label={`Cost ${l.name}`} />
                   </td>
                   <td style={{ ...td, textAlign: 'right' }}>{((Number(l.qty) || 0) * (Number(l.cost) || 0)).toFixed(2)}</td>
                   <td style={{ ...td, textAlign: 'right', fontWeight: 'bold' }} title={`Cost of one ${l.sellBy === 1 ? 'piece' : `unit of ${l.sellBy} pcs`}`}>
