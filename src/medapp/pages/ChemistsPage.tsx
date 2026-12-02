@@ -458,13 +458,16 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
     .filter((p) => vendorId === undefined || p.supplierId === Number(vendorId))
     .filter((p) => matches(q, p.name, p.sku, p.barcode))
 
+  const selectedReceipt = receipts.find((r) => String(r.id) === receiptId)
+  const transferInvoiceAll = Boolean(selectedReceipt && moveReceipt && mode === 'all')
   const items =
-    mode === 'all'
+    transferInvoiceAll
+      ? [] // The server transfers the selected invoice's lines, not unrelated branch stock.
+      : mode === 'all'
       ? shown.filter((p) => p.stock > 0).map((p) => ({ productId: p.id, qty: p.stock }))
       : Object.entries(qty)
           .map(([id, v]) => ({ productId: Number(id), qty: parseInt(v, 10) || 0 }))
           .filter((i) => i.qty > 0)
-  const selectedReceipt = receipts.find((r) => String(r.id) === receiptId)
   const receiptOptions = receipts
     .filter((r) => vendorId === undefined || r.vendor.trim().toUpperCase() === suppliers.find((s) => String(s.id) === vendorId)?.name.trim().toUpperCase())
     .map((r) => ({ value: String(r.id), label: `${r.docNo} · ${r.vendor || '—'}${r.invoice ? ` · inv ${r.invoice}` : ''} · ${r.date} · ${r.lines.length} lines / ${r.units} units${r.total ? ` · ${r.total}` : ''}` }))
@@ -480,7 +483,7 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
 
   const run = async () => {
     if (!from || !to || from === to) return toast('Pick two different chemists', 'error')
-    if (items.length === 0)
+    if (items.length === 0 && !transferInvoiceAll)
       return toast(mode === 'all' ? 'No medicines in stock to transfer' : 'Enter a quantity for at least one medicine', 'error')
     for (const i of items) {
       const p = products.find((x) => x.id === i.productId)
@@ -489,12 +492,15 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
     setBusy(true)
     try {
       const moveDocId = selectedReceipt && moveReceipt ? selectedReceipt.id : undefined
-      if (moveDocId !== undefined && !confirm(`Transfer ${items.length} medicine(s) to ${opts.find((o) => o.value === to)?.label} and move Direct Invoice ${selectedReceipt!.docNo} (${selectedReceipt!.vendor}) there too?`)) return
-      const r = await api<{ reference: string; movedDocNo?: string }>('/admin/transfer', {
+      const transferDescription = transferInvoiceAll
+        ? `Transfer all available stock from Direct Invoice ${selectedReceipt!.docNo}`
+        : `Transfer ${items.length} medicine(s)`
+      if (moveDocId !== undefined && !confirm(`${transferDescription} to ${opts.find((o) => o.value === to)?.label} and move the invoice there too?`)) return
+      const r = await api<{ reference: string; movedDocNo?: string; transferredItems?: number; transferredUnits?: number }>('/admin/transfer', {
         method: 'POST',
-        body: JSON.stringify({ from: Number(from), to: Number(to), items, moveDocId }),
+        body: JSON.stringify({ from: Number(from), to: Number(to), items, moveDocId, transferInvoiceAll }),
       })
-      toast(`Transferred ${items.length} medicine(s) · ${r.reference}${r.movedDocNo ? ` · ${r.movedDocNo} moved to ${opts.find((o) => o.value === to)?.label}` : ''}`)
+      toast(`${transferInvoiceAll ? `Invoice transfer complete · ${r.transferredItems ?? 0} medicine(s), ${r.transferredUnits ?? 0} unit(s)` : `Transferred ${items.length} medicine(s)`} · ${r.reference}${r.movedDocNo ? ` · ${r.movedDocNo} moved to ${opts.find((o) => o.value === to)?.label}` : ''}`)
       setQty({})
       if (r.movedDocNo) setReceiptId('')
       await refreshSource(from)
@@ -513,7 +519,7 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
     if (!confirm(`Move Direct Invoice ${selectedReceipt.docNo} (${selectedReceipt.vendor}) from ${opts.find((o) => o.value === from)?.label} to ${opts.find((o) => o.value === to)?.label}? Stock quantities will not change.`)) return
     setBusy(true)
     try {
-      const r = await api<{ reference: string; movedDocNo?: string }>('/admin/transfer', {
+      const r = await api<{ reference: string; movedDocNo?: string; transferredItems?: number; transferredUnits?: number }>('/admin/transfer', {
         method: 'POST',
         body: JSON.stringify({ from: Number(from), to: Number(to), items: [], moveDocId: selectedReceipt.id }),
       })
@@ -608,14 +614,14 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
         compact
       />
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 }}>
-        <span className="ma-label">{items.length} medicine(s) selected</span>
-        <Btn onClick={run} disabled={busy || items.length === 0 || !to}>
-          {busy ? 'Transferring…' : 'Transfer Stock'}
+        <span className="ma-label">{transferInvoiceAll ? `${selectedReceipt?.lines.length ?? 0} invoice line(s) selected` : `${items.length} medicine(s) selected`}</span>
+        <Btn onClick={run} disabled={busy || (items.length === 0 && !transferInvoiceAll) || !to}>
+          {busy ? 'Transferring…' : transferInvoiceAll ? 'Transfer Invoice Stock' : 'Transfer Stock'}
         </Btn>
         {selectedReceipt && <Btn onClick={() => void moveReceiptOnly()} disabled={busy || !to} title="Move the invoice record after stock has already been transferred">Move Invoice Record Only</Btn>}
       </div>
       <div className="ma-label ma-note" style={{ marginTop: 6 }}>
-        Select a Direct Invoice to move its record with the stock. Use “Move Invoice Record Only” if the stock transfer already succeeded; that action does not change stock.
+        With a Direct Invoice selected, All transfers only that invoice’s medicine lines and up to their remaining quantities. Use “Move Invoice Record Only” if its stock was already transferred; it does not change stock.
       </div>
     </Box>
   )
