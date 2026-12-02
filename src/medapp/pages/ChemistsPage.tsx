@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { db } from '../../db/db'
 import { logActivity } from '../../db/logs'
-import { HQ_NUMBER, chemCode } from '../../db/seedData'
+import { HQ_NUMBER, chemCode, cleanChemistName } from '../../db/seedData'
 import { api, syncNow, useSyncState } from '../../db/sync'
 import type { Branch, Product, Supplier } from '../../db/types'
 import { useSession } from '../../session'
@@ -278,7 +278,7 @@ function ChemistForm({ branches, selected, userName, userId }: { branches: Branc
     if (!selected) return toast('Click a chemist in the list first', 'error')
     setEditId(selected.id)
     setNo(String(selected.number))
-    setName(selected.name)
+    setName(cleanChemistName(selected.name))
     setLocation(selected.location ?? '')
     setPhone(selected.phone ?? '')
     setActive(selected.active)
@@ -288,7 +288,8 @@ function ChemistForm({ branches, selected, userName, userId }: { branches: Branc
     try {
       const n = Number(no)
       if (!Number.isInteger(n) || n < 1) throw new Error('Chemist No. must be a whole number from 1')
-      if (!name.trim()) throw new Error('Enter the chemist name')
+      const cleanName = cleanChemistName(name.toUpperCase())
+      if (!cleanName) throw new Error('Enter the chemist name')
       if (branches.some((b) => b.number === n && b.id !== editId)) throw new Error(`Chemist No. ${n} (${chemCode(n)}) already exists`)
       if (editId !== undefined) {
         const cur = branches.find((b) => b.id === editId)!
@@ -296,12 +297,12 @@ function ChemistForm({ branches, selected, userName, userId }: { branches: Branc
           const staff = await db.users.where('branchId').equals(editId).filter((u) => u.active).count()
           if (staff && !confirm(`Close ${chemCode(cur.number)}? Its ${staff} active cashier(s) will not be able to sign in.`)) return
         }
-        await db.branches.update(editId, { number: n, name: name.trim().toUpperCase(), location: location.trim(), phone: phone.trim(), active })
-        await logActivity('settings', `Chemist ${chemCode(n)} updated`, { detail: `${name.trim().toUpperCase()}${active ? '' : ' · closed'}`, userId, userName })
+        await db.branches.update(editId, { number: n, name: cleanName, location: location.trim(), phone: phone.trim(), active })
+        await logActivity('settings', `Chemist ${chemCode(n)} updated`, { detail: `${cleanName}${active ? '' : ' · closed'}`, userId, userName })
         toast(`${chemCode(n)} saved`)
       } else {
-        await db.branches.add({ number: n, name: name.trim().toUpperCase(), location: location.trim(), phone: phone.trim(), active, createdAt: Date.now() })
-        await logActivity('settings', `Chemist ${chemCode(n)} created`, { detail: name.trim().toUpperCase(), userId, userName })
+        await db.branches.add({ number: n, name: cleanName, location: location.trim(), phone: phone.trim(), active, createdAt: Date.now() })
+        await logActivity('settings', `Chemist ${chemCode(n)} created`, { detail: cleanName, userId, userName })
         toast(`${chemCode(n)} created. Next: add its cashier in User Management, then key in its medicines.`)
       }
       reset()

@@ -5,7 +5,7 @@ import crypto from 'node:crypto'
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import { sql } from './db'
 import { hashPassword } from '../src/lib/sha256'
-import { HQ_NUMBER, SEED_BRANCH, SEED_PURCHASE, SEED_USERS, chemCode, chemCodeProblem, registerChemCodes } from '../src/db/seedData'
+import { HQ_NUMBER, SEED_BRANCH, SEED_PURCHASE, SEED_USERS, chemCode, chemCodeProblem, cleanChemistName, registerChemCodes } from '../src/db/seedData'
 import { COUNTER_FIELDS, GLOBAL_KV_KEYS, GLOBAL_TABLES, SYNCED_TABLES, hasAdminRights, isLocalKvKey, isSeqKvKey } from '../src/db/syncSchema'
 import { MEDICINE_GROUPS, MEDICINE_LIST } from '../src/db/medicineList'
 import type { Branch, MedicineNameRec, Product, Role, StaffMessage, Supplier, User } from '../src/db/types'
@@ -46,6 +46,7 @@ const getRow = (tbl: string, scope: number, id: string | number) => stmt.get.get
 const parse = (row: Row | undefined): Rec | undefined => (row && !row.deleted && row.data ? (JSON.parse(row.data) as Rec) : undefined)
 
 function writeRow(tbl: string, scope: number, id: string | number, data: Rec | null, ts: number, userId: number | null) {
+  if (tbl === 'branches' && data && typeof data.name === 'string') data = { ...data, name: cleanChemistName(data.name) }
   const seq = (stmt.nextSeq.get() as { v: number }).v
   stmt.upsert.run({
     tbl,
@@ -153,6 +154,13 @@ export function ensureSeeds(): void {
         writeRow('users', 0, u.id, { ...u, salt, passHash: hashPassword(salt, 'subgeo22') } as unknown as Rec, Date.now(), null)
         console.log(`Account "${u.username}" had no password: it is now subgeo22`)
       }
+    }
+  })()
+  // Remove only a duplicated default code at the end of saved chemist names.
+  sql.transaction(() => {
+    for (const b of branches()) {
+      const name = cleanChemistName(b.name)
+      if (name !== b.name) writeRow('branches', 0, b.id!, { ...b, name }, Date.now(), null)
     }
   })()
   seedStandardMedicineData()

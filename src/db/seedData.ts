@@ -97,3 +97,8 @@ export function chemCode(number: number | undefined): string {
   if (number === undefined || number === null) return ''
   return customCodes.get(number) ?? defaultChemCode(number)
 }
+
+/** Remove the redundant default code sometimes appended to a chemist's display name. */
+export function cleanChemistName(name: string | undefined): string {
+  return (name ?? '').trim().replace(/\s+-\s+SUBGEO\s*\d+\s*$/i, '').trim()
+}
