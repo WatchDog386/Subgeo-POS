@@ -595,7 +595,21 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
         const p = matchProduct(products, l.code, l.name)
         const pk = packFor(p, l.name)
         const conv = pk.from !== 'medicine' && looksPerPack(p, Number(pk.perPack), l.unitPrice)
-        return { key: i, include: true, code: l.code ?? '', name: l.name.toUpperCase(), qty: String(l.qty), cost: orderDocument ? '' : l.unitPrice.toFixed(2), productId: p?.id, price: '', best: '', vat: p?.taxable ?? false, ...pk, convert: conv }
+        const perUnitFactor = conv && p && Number(pk.perPack) > 1 && Number(pk.perPack) % pk.sellBy === 0 ? Number(pk.perPack) / pk.sellBy : 1
+        return {
+          key: i,
+          include: true,
+          code: l.code ?? '',
+          name: l.name.toUpperCase(),
+          qty: String(l.qty),
+          cost: orderDocument ? '' : l.unitPrice.toFixed(2),
+          productId: p?.id,
+          price: p && p.price > 0 ? (Math.round(p.price / perUnitFactor) / 100).toFixed(2) : '',
+          best: p?.minPrice && p.minPrice > 0 ? (Math.round(p.minPrice / perUnitFactor) / 100).toFixed(2) : '',
+          vat: p?.taxable ?? false,
+          ...pk,
+          convert: conv,
+        }
       }),
     )
   }
@@ -609,7 +623,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
     const per = Number(l.perPack)
     return l.convert && l.productId !== undefined && per > 1 && per % l.sellBy === 0 ? per / l.sellBy : 1
   }
-  /** Selling price of one unit (KES): typed, else the current one (per unit), else cost of 1 + markup. */
+  /** Selling price of one unit (KES): prefilled from the matched medicine, editable, or from markup for a new one. */
   const priceOf = (l: ImportLine) => {
     if (l.price.trim()) return Number(l.price)
     const p = l.productId !== undefined ? byId.get(l.productId) : undefined
@@ -776,7 +790,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
               <th style={th} title="Price of one pack on the invoice">Pack Cost</th>
               <th style={th}>Amount</th>
               <th style={th} title="Cost of one selling unit = Pack Cost ÷ units in a pack">Cost of 1</th>
-              <th style={th} title="Selling price of one unit (blank = keep the current one)">Selling Price</th>
+              <th style={th} title="Prefilled from this medicine's saved selling price; edit it here if it should change">Selling Price</th>
               <th style={th} title="Lowest price one unit may be sold for (KES)">Best Price</th>
               <th style={th}>VAT</th>
             </tr>
@@ -843,7 +857,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
                       placeholder={sell ? sell.toFixed(2) : 'price'}
                       onChange={(e) => set(l.key, { price: e.target.value })}
                       aria-label={`Selling price ${l.name}`}
-                      title={p ? `Current selling price ${(p.price / 100).toFixed(2)}${f > 1 ? ` per pack = ${(Math.round(p.price / f) / 100).toFixed(2)} per unit` : ' per unit'} — type a new one to change it` : 'Selling price of one unit (blank = cost of 1 + markup)'}
+                      title={p ? `Saved selling price ${(p.price / 100).toFixed(2)}${f > 1 ? ` per pack = ${(Math.round(p.price / f) / 100).toFixed(2)} per unit` : ' per unit'} — edit this value if it should change` : 'Selling price of one unit (blank = cost of 1 + markup)'}
                     />
                   </td>
                   <td style={td}>
