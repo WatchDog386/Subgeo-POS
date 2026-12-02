@@ -516,6 +516,42 @@ syncRouter.get('/admin/suppliers', requireAuth, requireOwner, (_req, res) => {
   res.json(listTable<Supplier>('suppliers', 0).sort((a, b) => a.name.localeCompare(b.name)))
 })
 
+/** Direct invoice receipts at one chemist, available when moving stock and its GRN. */
+syncRouter.get('/admin/receipts', requireAuth, requireOwner, (req, res) => {
+  const branchId = branchParam(req.query.branch)
+  if (!branchId) {
+    res.status(400).json({ error: 'branch is required' })
+    return
+  }
+  const docs = listTable<Rec>('docs', branchId).filter((d) => d.slug === 'pur-grn-direct-invoice')
+  res.json(
+    docs
+      .map((d) => {
+        const values = (d.values ?? {}) as Record<string, string>
+        const lines = ((d.lines ?? []) as { productId?: number; name: string; qty: number }[]).map((l) => ({ productId: l.productId, name: l.name, qty: l.qty }))
+        return {
+          id: d.id,
+          docNo: values.docNo ?? d.docNo ?? '',
+          vendor: values.vendorName ?? '',
+          invoice: values.invoice ?? '',
+          date: values.mrnDate ?? values.invoiceDate ?? '',
+          total: values.total ?? '',
+          createdAt: d.createdAt,
+          lines,
+          units: lines.reduce((sum, l) => sum + (Number(l.qty) || 0), 0),
+        }
+      })
+      .sort((a, b) => Number(b.createdAt) - Number(a.createdAt)),
+  )
+})
+
+const transferName = (name: string) => name.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim()
+/** Match the same medicine in another chemist; codes can be reused across branches. */
+function matchAtDestination(dest: (Product & { id: number })[], src: Product): (Product & { id: number }) | undefined {
+  const name = transferName(src.name)
+  return dest.find((p) => p.sku.toUpperCase() === src.sku.toUpperCase() && transferName(p.name) === name) ?? dest.find((p) => transferName(p.name) === name)
+}
+
 /** Copy the medicine list of one chemist into another (zero stock; existing SKUs are skipped). */
 syncRouter.post('/admin/copy-catalogue', requireAuth, requireOwner, (req, res) => {
   const user = (req as AuthedRequest).user
@@ -541,25 +577,35 @@ syncRouter.post('/admin/copy-catalogue', requireAuth, requireOwner, (req, res) =
   res.json({ ok: true, added })
 })
 
-/** Move stock from one chemist to another. Creates the medicine at the receiving chemist if it has none with that SKU. */
+/** Move stock between chemists and optionally move the Direct Invoice that recorded its receipt. */
 syncRouter.post('/admin/transfer', requireAuth, requireOwner, (req, res) => {
   const user = (req as AuthedRequest).user
   const from = branchParam(req.body?.from)
   const to = branchParam(req.body?.to)
   const items = Array.isArray(req.body?.items) ? (req.body.items as { productId: number; qty: number }[]) : []
+  const moveDocId = req.body?.moveDocId !== undefined && req.body?.moveDocId !== null ? Number(req.body.moveDocId) : undefined
   if (!from || !to || from === to || !parse(getRow('branches', 0, to))) {
     res.status(400).json({ error: 'Pick two different chemists' })
     return
   }
-  if (items.length === 0 || items.some((i) => !Number.isInteger(i.qty) || i.qty <= 0)) {
+  if (items.some((i) => !Number.isInteger(i.qty) || i.qty <= 0) || (items.length === 0 && moveDocId === undefined)) {
     res.status(400).json({ error: 'Enter a whole quantity above 0 for each medicine' })
     return
   }
+  if (moveDocId !== undefined && (!Number.isSafeInteger(moveDocId) || moveDocId <= 0)) {
+    res.status(400).json({ error: 'Pick a valid Direct Invoice record to move' })
+    return
+  }
   const now = Date.now()
-  const ref = `TRF-${branchCode(from)}-${branchCode(to)}-${now.toString(36).toUpperCase()}`
+  const ref = `${items.length ? 'TRF' : 'DOC'}-${branchCode(from)}-${branchCode(to)}-${now.toString(36).toUpperCase()}`
+  let movedDocNo = ''
   try {
     sql.transaction(() => {
       const dest = listTable<Product & { id: number }>('products', to)
+      const idAtDest = new Map<number, number>()
+      const moveDoc = moveDocId === undefined ? undefined : parse(getRow('docs', from, moveDocId))
+      if (moveDocId !== undefined && (!moveDoc || moveDoc.slug !== 'pur-grn-direct-invoice')) throw new Error('That Direct Invoice is no longer at the sending chemist')
+      const moveLines = (moveDoc?.lines ?? []) as Rec[]
       for (const item of items) {
         const src = parse(getRow('products', from, item.productId)) as (Product & { id: number }) | undefined
         if (!src) throw new Error(`Medicine ${item.productId} not found at ${branchCode(from)}`)
@@ -567,25 +613,47 @@ syncRouter.post('/admin/transfer', requireAuth, requireOwner, (req, res) => {
         writeRow('products', from, src.id, { ...src, stock: src.stock - item.qty, updatedAt: now }, now, user.id)
         writeRow('movements', from, newServerId(), { productId: src.id, change: -item.qty, reason: 'transfer', reference: ref, note: `To ${branchCode(to)}`, userId: user.id, at: now }, now, user.id)
 
-        let target = dest.find((p) => p.sku.toUpperCase() === src.sku.toUpperCase())
+        let target = matchAtDestination(dest, src)
         if (target) {
           target = { ...target, stock: target.stock + item.qty, updatedAt: now }
+          dest[dest.findIndex((p) => p.id === target!.id)] = target
         } else {
-          target = { ...src, id: newServerId(), stock: item.qty, createdAt: now, updatedAt: now }
+          const clash = dest.some((p) => p.sku.toUpperCase() === src.sku.toUpperCase())
+          const sku = clash ? `${src.sku}-${branchCode(from)}` : src.sku
+          target = { ...src, id: newServerId(), sku, barcode: clash ? sku : src.barcode, stock: item.qty, createdAt: now, updatedAt: now }
           dest.push(target)
         }
+        idAtDest.set(src.id, target.id)
         writeRow('products', to, target.id, target as unknown as Rec, now, user.id)
         writeRow('movements', to, newServerId(), { productId: target.id, change: item.qty, reason: 'transfer', reference: ref, note: `From ${branchCode(from)}`, userId: user.id, at: now }, now, user.id)
       }
-      const detail = `${items.length} medicine(s) · ${ref}`
-      addLog(from, user, `Stock transferred to ${branchCode(to)}`, detail)
-      addLog(to, user, `Stock received from ${branchCode(from)}`, detail)
+      if (moveDoc && moveDocId !== undefined) {
+        // A record-only move is useful when the stock transfer already happened.
+        // In that case, resolve every invoice line to the existing destination medicine.
+        for (const line of moveLines) {
+          if (line.productId === undefined || idAtDest.has(Number(line.productId))) continue
+          const src = parse(getRow('products', from, Number(line.productId))) as (Product & { id: number }) | undefined
+          const target = src ? matchAtDestination(dest, src) : undefined
+          if (target) idAtDest.set(Number(line.productId), target.id)
+        }
+        const missing = moveLines.find((line) => line.productId !== undefined && !idAtDest.has(Number(line.productId)))
+        if (missing) throw new Error(`Cannot move this Direct Invoice until ${String(missing.name)} exists at ${branchCode(to)}`)
+        const lines = moveLines.map((line) => (line.productId !== undefined ? { ...line, productId: idAtDest.get(Number(line.productId)) } : line))
+        const values: Rec = { ...((moveDoc.values ?? {}) as Rec), transferredFrom: branchCode(from), transferRef: ref }
+        movedDocNo = String(values.docNo ?? moveDoc.docNo ?? '')
+        writeRow('docs', to, moveDocId, { ...moveDoc, lines, values, updatedAt: now }, now, user.id)
+        writeRow('docs', from, moveDocId, null, now, user.id)
+      }
+      const action = movedDocNo ? `${movedDocNo} moved` : ''
+      const detail = `${items.length ? `${items.length} medicine(s)` : 'Direct Invoice record only'}${action ? ` · ${action}` : ''} · ${ref}`
+      addLog(from, user, items.length ? `Stock transferred to ${branchCode(to)}` : `Direct Invoice moved to ${branchCode(to)}`, detail)
+      addLog(to, user, items.length ? `Stock received from ${branchCode(from)}` : `Direct Invoice moved from ${branchCode(from)}`, detail)
     })()
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : String(e) })
     return
   }
-  res.json({ ok: true, reference: ref })
+  res.json({ ok: true, reference: ref, movedDocNo })
 })
 
 /* ── helpers ──────────────────────────────────────────────────────────────── */

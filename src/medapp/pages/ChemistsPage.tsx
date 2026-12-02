@@ -389,12 +389,27 @@ function CopyCatalogue({ branches, onDone }: { branches: Branch[]; onDone: () =>
 }
 
 /* ── Transfer stock between chemists ─────────────────────────────────────── */
+type TransferReceipt = {
+  id: number
+  docNo: string
+  vendor: string
+  invoice: string
+  date: string
+  total: string
+  createdAt: number
+  lines: { productId?: number; name: string; qty: number }[]
+  units: number
+}
+
 function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () => void }) {
   const toast = useToast()
   const opts = branches.map((b) => ({ value: String(b.id), label: `${chemCode(b.number)} - ${b.name}` }))
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
   const [products, setProducts] = useState<(Product & { id: number })[]>([])
+  const [receipts, setReceipts] = useState<TransferReceipt[]>([])
+  const [receiptId, setReceiptId] = useState('')
+  const [moveReceipt, setMoveReceipt] = useState(true)
   const [q, setQ] = useState('')
   const [qty, setQty] = useState<Record<number, string>>({})
   const [busy, setBusy] = useState(false)
@@ -419,11 +434,20 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
   useEffect(() => {
     setQty({})
     setProducts([])
+    setReceipts([])
+    setReceiptId('')
     setVendorId(undefined)
     if (!from) return
     let cancelled = false
-    api<(Product & { id: number })[]>(`/admin/products?branch=${from}`)
-      .then((list) => !cancelled && setProducts(list.filter((p) => p.active && p.trackStock)))
+    Promise.all([
+      api<(Product & { id: number })[]>(`/admin/products?branch=${from}`),
+      api<TransferReceipt[]>(`/admin/receipts?branch=${from}`),
+    ])
+      .then(([list, docs]) => {
+        if (cancelled) return
+        setProducts(list.filter((p) => p.active && p.trackStock))
+        setReceipts(docs)
+      })
       .catch((e) => toast(e instanceof Error ? e.message : String(e), 'error'))
     return () => {
       cancelled = true
@@ -440,6 +464,19 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
       : Object.entries(qty)
           .map(([id, v]) => ({ productId: Number(id), qty: parseInt(v, 10) || 0 }))
           .filter((i) => i.qty > 0)
+  const selectedReceipt = receipts.find((r) => String(r.id) === receiptId)
+  const receiptOptions = receipts
+    .filter((r) => vendorId === undefined || r.vendor.trim().toUpperCase() === suppliers.find((s) => String(s.id) === vendorId)?.name.trim().toUpperCase())
+    .map((r) => ({ value: String(r.id), label: `${r.docNo} · ${r.vendor || '—'}${r.invoice ? ` · inv ${r.invoice}` : ''} · ${r.date} · ${r.lines.length} lines / ${r.units} units${r.total ? ` · ${r.total}` : ''}` }))
+
+  const refreshSource = async (branch: string) => {
+    const [list, docs] = await Promise.all([
+      api<(Product & { id: number })[]>(`/admin/products?branch=${branch}`),
+      api<TransferReceipt[]>(`/admin/receipts?branch=${branch}`),
+    ])
+    setProducts(list.filter((p) => p.active && p.trackStock))
+    setReceipts(docs)
+  }
 
   const run = async () => {
     if (!from || !to || from === to) return toast('Pick two different chemists', 'error')
@@ -451,11 +488,38 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
     }
     setBusy(true)
     try {
-      const r = await api<{ reference: string }>('/admin/transfer', { method: 'POST', body: JSON.stringify({ from: Number(from), to: Number(to), items }) })
-      toast(`Transferred ${items.length} medicine(s) · ${r.reference}`)
+      const moveDocId = selectedReceipt && moveReceipt ? selectedReceipt.id : undefined
+      if (moveDocId !== undefined && !confirm(`Transfer ${items.length} medicine(s) to ${opts.find((o) => o.value === to)?.label} and move Direct Invoice ${selectedReceipt!.docNo} (${selectedReceipt!.vendor}) there too?`)) return
+      const r = await api<{ reference: string; movedDocNo?: string }>('/admin/transfer', {
+        method: 'POST',
+        body: JSON.stringify({ from: Number(from), to: Number(to), items, moveDocId }),
+      })
+      toast(`Transferred ${items.length} medicine(s) · ${r.reference}${r.movedDocNo ? ` · ${r.movedDocNo} moved to ${opts.find((o) => o.value === to)?.label}` : ''}`)
       setQty({})
-      const list = await api<(Product & { id: number })[]>(`/admin/products?branch=${from}`)
-      setProducts(list.filter((p) => p.active && p.trackStock))
+      if (r.movedDocNo) setReceiptId('')
+      await refreshSource(from)
+      await syncNow()
+      onDone()
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const moveReceiptOnly = async () => {
+    if (!from || !to || from === to) return toast('Pick two different chemists', 'error')
+    if (!selectedReceipt) return toast('Select a Direct Invoice record first', 'error')
+    if (!confirm(`Move Direct Invoice ${selectedReceipt.docNo} (${selectedReceipt.vendor}) from ${opts.find((o) => o.value === from)?.label} to ${opts.find((o) => o.value === to)?.label}? Stock quantities will not change.`)) return
+    setBusy(true)
+    try {
+      const r = await api<{ reference: string; movedDocNo?: string }>('/admin/transfer', {
+        method: 'POST',
+        body: JSON.stringify({ from: Number(from), to: Number(to), items: [], moveDocId: selectedReceipt.id }),
+      })
+      toast(`${r.movedDocNo || selectedReceipt.docNo} record moved to ${opts.find((o) => o.value === to)?.label} · ${r.reference}`)
+      setReceiptId('')
+      await refreshSource(from)
       await syncNow()
       onDone()
     } catch (e) {
@@ -479,6 +543,15 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
         />
         <span className="ma-label ma-bold-label">To</span>
         <Select value={to} onChange={setTo} options={[{ value: '', label: 'SELECT' }, ...opts]} width={170} />
+      </div>
+      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }}>
+        <span className="ma-label ma-bold-label">Direct Invoice</span>
+        <Select value={receiptId} onChange={setReceiptId} options={[{ value: '', label: receipts.length ? 'SELECT INVOICE TO MOVE' : 'no direct invoices at this chemist' }, ...receiptOptions]} width={360} />
+        {selectedReceipt && (
+          <Check checked={moveReceipt} onChange={setMoveReceipt} dark title="Move the selected Direct Invoice record along with stock">
+            Move this invoice with stock
+          </Check>
+        )}
       </div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 }}>
         <span className="ma-label ma-bold-label">Mode</span>
@@ -536,12 +609,13 @@ function TransferStock({ branches, onDone }: { branches: Branch[]; onDone: () =>
       />
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 }}>
         <span className="ma-label">{items.length} medicine(s) selected</span>
-        <Btn onClick={run} disabled={busy || items.length === 0}>
+        <Btn onClick={run} disabled={busy || items.length === 0 || !to}>
           {busy ? 'Transferring…' : 'Transfer Stock'}
         </Btn>
+        {selectedReceipt && <Btn onClick={() => void moveReceiptOnly()} disabled={busy || !to} title="Move the invoice record after stock has already been transferred">Move Invoice Record Only</Btn>}
       </div>
       <div className="ma-label ma-note" style={{ marginTop: 6 }}>
-        Stock leaves the first chemist and arrives at the second at once; both stock ledgers show the transfer. A medicine the receiving chemist lacks is created there.
+        Select a Direct Invoice to move its record with the stock. Use “Move Invoice Record Only” if the stock transfer already succeeded; that action does not change stock.
       </div>
     </Box>
   )
