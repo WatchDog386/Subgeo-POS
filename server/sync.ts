@@ -387,6 +387,11 @@ syncRouter.post('/sync/push', requireAuth, (req, res) => {
           for (const f of COUNTER_FIELDS[t] ?? []) next[f] = Number(existing[f] ?? 0) + (Number(deltas[f]) || 0)
           if (t === 'kv' && isSeqKvKey(String(id))) next.value = Math.max(Number(existing.value ?? 0), Number(data.value ?? 0))
         }
+        // Older tills do not send the optional custom branch code. Keep the saved
+        // value when they update a branch's other details.
+        if (t === 'branches' && existing && !Object.prototype.hasOwnProperty.call(data, 'code') && existing.code !== undefined) {
+          next.code = existing.code
+        }
         writeRow(t, scope, id, next, Math.max(ts, row?.ts ?? 0), user.id)
         if (t === 'kv' && isLegacyKvKey(String(id))) legacyPushed = true
       }
