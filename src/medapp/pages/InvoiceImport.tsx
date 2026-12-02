@@ -2,7 +2,7 @@
 // Reads full item details from supplier invoices, or names and quantities from
 // order documents; matches lines to existing medicines, then lets the buyer
 // review costs before receiving stock and filing the PDF on an MRN document.
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db } from '../../db/db'
 import { logActivity } from '../../db/logs'
@@ -568,7 +568,6 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
   const [saving, setSaving] = useState(false)
   const [lines, setLines] = useState<ImportLine[] | null>(null)
   const view = useReviewView('invoice-review')
-  const pdfUrl = usePdfUrl(file.data)
   const markupV = markup ?? savedMarkup
   const expenseV = expense ?? lastExpense
 
@@ -708,7 +707,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
   const small = (w: number, right = true): React.CSSProperties => ({ width: w, height: 19, fontSize: 11, textAlign: right ? 'right' : 'left', padding: '0 3px' })
   const bad = (on: boolean): React.CSSProperties => (on ? { borderColor: '#e57373', background: '#fff1f1' } : {})
   return (
-    <Dialog title={`Upload ${orderDocument ? 'Order Document' : 'Supplier Invoice'} — ${file.name}`} onClose={onClose} width={1320} sizable="invoice-review">
+    <Dialog title={`Upload ${orderDocument ? 'Order Document' : 'Supplier Invoice'} — ${file.name}`} onClose={onClose} width={1320} sizable="invoice-review" fullScreenByDefault>
       <div style={{ display: 'flex', gap: 18, alignItems: 'center', flexWrap: 'wrap' }}>
         <Btn onClick={onClose} title="Back to Pur/GRN (Direct Invoice) without receiving">
           ◀ Back
@@ -756,18 +755,13 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
         <Check checked={list.length > 0 && list.every((l) => l.include)} onChange={(v) => setLines((ls) => (ls ?? []).map((l) => ({ ...l, include: v })))} dark>
           All
         </Check>
-        <ViewControls view={view} pdf={!!pdfUrl} />
+        <ViewControls view={view} />
         <span className="ma-label ma-note" style={{ fontSize: 10 }}>
           {orderDocument ? <>Qty comes from the order. Enter the matching supplier invoice&apos;s <b>Pack Cost</b> for every line, then check <b>Pcs/Pack</b> and <b>Sell By</b>.</> : <>Qty and Pack Cost are as on the invoice (packs / boxes). Check <b>Pcs/Pack</b> (read from the description where it says e.g. 100S, 10X10) and choose <b>Sell By</b>: each, a pair, or the whole pack. Stock goes up by <b>Units</b>; <b>Cost of 1</b> = Pack Cost ÷ units in a pack. Selling</>}
           Price and <b>Best Price</b> (the lowest it may be sold for, KES) are per unit.
         </span>
       </div>
       <div className="ma-fill">
-        {view.showPdf && pdfUrl && (
-          <div style={{ width: '42%', minWidth: 220, maxWidth: '75%', resize: 'horizontal', overflow: 'hidden', border: '1px solid #c3c3c3', background: '#525659', display: 'flex' }} title="Drag the bottom-right corner to make the invoice wider or narrower">
-            <iframe src={pdfUrl} title={`Invoice ${file.name}`} style={{ flex: 1, border: 0, width: '100%', height: '100%' }} />
-          </div>
-        )}
       <div style={{ flex: 1, minWidth: 0, overflow: 'auto', border: '1px solid #c3c3c3', background: '#fff' }}>
         <table style={{ borderCollapse: 'collapse', width: '100%', zoom: view.zoom }}>
           <thead>
@@ -894,7 +888,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
 
 // ---------------------------------------------------------------- review view
 
-/** How the review is shown: invoice PDF beside the lines, and table text size. Remembered per review. */
+/** Table text size, remembered per review. */
 function useReviewView(key: string) {
   const read = <T,>(k: string, fallback: T): T => {
     try {
@@ -904,7 +898,6 @@ function useReviewView(key: string) {
       return fallback
     }
   }
-  const [showPdf, setShowPdfState] = useState(() => read('pdf', true))
   const [zoom, setZoomState] = useState(() => read('zoom', 1))
   const save = (k: string, v: unknown) => {
     try {
@@ -914,12 +907,7 @@ function useReviewView(key: string) {
     }
   }
   return {
-    showPdf,
     zoom,
-    setShowPdf: (v: boolean) => {
-      setShowPdfState(v)
-      save('pdf', v)
-    },
     setZoom: (v: number) => {
       const z = Math.min(1.6, Math.max(0.6, Math.round(v * 10) / 10))
       setZoomState(z)
@@ -928,36 +916,9 @@ function useReviewView(key: string) {
   }
 }
 
-/** A blob: URL for the uploaded PDF (browsers won't show data: PDFs in a frame). */
-function usePdfUrl(data: string): string | null {
-  const url = useMemo(() => {
-    if (!data.startsWith('data:application/pdf')) return null
-    try {
-      const bin = atob(data.slice(data.indexOf(',') + 1))
-      const bytes = new Uint8Array(bin.length)
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-      return URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }))
-    } catch {
-      return null
-    }
-  }, [data])
-  useEffect(
-    () => () => {
-      if (url) URL.revokeObjectURL(url)
-    },
-    [url],
-  )
-  return url
-}
-
-function ViewControls({ view, pdf }: { view: ReturnType<typeof useReviewView>; pdf: boolean }) {
+function ViewControls({ view }: { view: ReturnType<typeof useReviewView> }) {
   return (
     <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', marginLeft: 'auto' }}>
-      {pdf && (
-        <Btn onClick={() => view.setShowPdf(!view.showPdf)} title="Show the uploaded invoice beside the lines">
-          {view.showPdf ? 'Hide invoice' : 'Show invoice'}
-        </Btn>
-      )}
       <span className="ma-label">Text size</span>
       <Btn onClick={() => view.setZoom(view.zoom - 0.1)} title="Smaller — see more lines at once" disabled={view.zoom <= 0.6}>
         A−
@@ -1091,7 +1052,7 @@ function StockReportReview({ stock, file, onClose, onDone }: { stock: StockRepor
         <Check checked={list.length > 0 && list.every((l) => l.include)} onChange={(v) => setLines((ls) => (ls ?? []).map((l) => ({ ...l, include: v })))} dark>
           All
         </Check>
-        <ViewControls view={view} pdf={false} />
+        <ViewControls view={view} />
         <span className="ma-label ma-note" style={{ fontSize: 10 }}>
           Qty received is added to stock. For new medicines the Retail Price is required. Whole Price and Best Price are stored on the medicine form. UOM is saved with the medicine.
         </span>

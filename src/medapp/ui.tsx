@@ -751,6 +751,7 @@ export function Dialog({
   footer,
   width,
   sizable,
+  fullScreenByDefault,
 }: {
   title: ReactNode
   onClose: () => void
@@ -759,11 +760,15 @@ export function Dialog({
   width?: number
   /** Resizable from the corner, with a full-screen button (remembered under this key). */
   sizable?: string
+  /** Open this sizable dialog in full-screen mode each time. */
+  fullScreenByDefault?: boolean
 }) {
   const fullKey = sizable ? `ma-dialog-full:${sizable}` : ''
   const [full, setFull] = useState(() => {
+    if (fullScreenByDefault) return true
     try {
-      return !!fullKey && localStorage.getItem(fullKey) === '1'
+      const saved = fullKey ? localStorage.getItem(fullKey) : null
+      return saved === '1'
     } catch {
       return false
     }
