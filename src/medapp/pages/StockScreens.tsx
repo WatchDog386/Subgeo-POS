@@ -144,6 +144,7 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
   const blank = (): GLine => ({ key: `${Date.now()}-${Math.random()}`, name: '', code: '', qty: '0.0', rate: '', discPct: '0.0', less: '0.0', vatPct: '0.0', expiry: '', batch: '', retail: '', best: '' })
   const [v, setV] = useState({ location: '', docNo: '', date: dmy(Date.now(), '/'), status: 'GOOD RECEIVED', receivedBy: '', vendor: '', phone: '', address: '', email: '', invoice: '', expense: '' })
   const [lines, setLines] = useState<GLine[]>([blank()])
+  const [lineSearch, setLineSearch] = useState('')
   const [orig, setOrig] = useState<DocRecord>()
   const [jasper, setJasper] = useState(true)
   const [sms, setSms] = useState(false)
@@ -183,8 +184,15 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
 
   const calc = lines.map(gCalc)
   const sum = calc.reduce((s, c) => ({ disc: s.disc + c.discAmt + c.less, vat: s.vat + c.vat, total: s.total + c.total }), { disc: 0, vat: 0, total: 0 })
+  const visibleLines = lines
+    .map((line, index) => ({ line, index }))
+    .filter(({ line }) => {
+      const query = lineSearch.trim().toUpperCase()
+      return !query || line.name.toUpperCase().includes(query) || line.code.toUpperCase().includes(query)
+    })
   const setLine = (key: string, patch: Partial<GLine>) => setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...patch } : l)))
   const addRow = () => {
+    setLineSearch('')
     setLines((ls) => [...ls, blank()])
     setTab('product')
   }
@@ -363,7 +371,16 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
         <IBtn lg title="View the list" onClick={onClose}>
           <EyeIcon />
         </IBtn>
-        <IBtn lg title="Clear the form" onClick={() => !orig && setLines([blank()])}>
+        <IBtn
+          lg
+          title="Clear the form"
+          onClick={() => {
+            if (!orig) {
+              setLines([blank()])
+              setLineSearch('')
+            }
+          }}
+        >
           <RefreshGlyph />
         </IBtn>
         {!orig && (
@@ -453,6 +470,14 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
               PRODUCT DETAILS FORM
             </span>
             <Btn onClick={addRow}>NEW ROW(F7)</Btn>
+            <input
+              className="ma-input"
+              style={{ width: 220 }}
+              value={lineSearch}
+              placeholder="Search medicine or code"
+              aria-label="Search medicine in invoice"
+              onChange={(e) => setLineSearch(e.target.value)}
+            />
             <span className="ma-label" style={{ fontSize: 10 }}>
               Press the lookup to pick a medicine already in stock (it is topped up); type a new name to add a new medicine.
             </span>
@@ -468,7 +493,7 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
               </tr>
             </thead>
             <tbody>
-              {lines.map((l, i) => {
+              {visibleLines.map(({ line: l, index: i }) => {
                 const c = calc[i]
                 const p = l.productId !== undefined ? products.find((x) => x.id === l.productId) : undefined
                 return (
@@ -503,6 +528,13 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
                   </tr>
                 )
               })}
+              {!visibleLines.length && (
+                <tr>
+                  <td colSpan={15} style={{ color: '#888', padding: 8 }}>
+                    No medicines match this search.
+                  </td>
+                </tr>
+              )}
               <tr>
                 <td style={{ fontSize: 11 }}>SUM</td>
                 <td colSpan={4} />

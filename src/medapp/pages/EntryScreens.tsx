@@ -1085,11 +1085,11 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
   const calc = lines.map((l) => {
     const qty = n(l.qty)
     const price = toCents(l.price || '0')
-    const discount = toCents(l.disc || '0')
+    const discount = isReturn ? toCents(l.disc || '0') : 0
     return { qty, price, discount, cost: toCents(l.cost || '0'), amount: Math.max(0, Math.round(qty * price) - discount), totalCost: Math.round(qty * toCents(l.cost || '0')) }
   })
   const gross = calc.reduce((s, c) => s + c.amount, 0)
-  const pharmaPct = isReturn ? 0 : Math.min(100, Math.max(0, n(patient.pharma)))
+  const pharmaPct = isService ? Math.min(100, Math.max(0, n(patient.pharma))) : 0
   const pharmaDisc = Math.round((gross * pharmaPct) / 100)
   const bill = gross - pharmaDisc
   const paid = Object.fromEntries(PAY_FIELDS.map(([k]) => [k, toCents(pay[k] || '0')])) as Record<PayKey, number>
@@ -1207,10 +1207,6 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
       setTab('pay')
       throw new Error('Type the CHEQUE NO')
     }
-    if (!isReturn && payableMethod !== 'account' && entered.cash === 0 && entered.paybill === 0) {
-      setTab('pay')
-      throw new Error('PAYMENT DETAILS: enter CASH and PAYBILL amounts')
-    }
     if (entered.mpesa + entered.card + entered.cheque > bill) throw new Error('Only cash can be more than the Bill Amount (the change is given in cash)')
     const owing = Math.max(0, bill - got)
     if (owing > 0) {
@@ -1321,7 +1317,7 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
   useEntryKeys({ save: () => void save(), back: onClose, newRow: addRow })
 
   const account = isReturn ? 'OTC MEDICINE RETURN' : isService ? 'OP service Bill' : 'OTC MEDICINE ISSUE'
-  const W = { name: 140, form: 55, instr: 145, qty: 50, cost: 55, tcost: 70, price: 70, disc: 70, amt: 70, batch: 95, exp: 95 }
+  const W = { name: 140, form: 55, qty: 50, cost: 55, tcost: 70, price: 70, amt: 70, batch: 95, exp: 95 }
   const payLabelStyle: CSSProperties = { textAlign: 'right', paddingRight: 14 }
   const readOnlyPrice = isReturn
   const title = isReturn ? 'OTC Medicine Isse Return' : isService ? 'Service Request/Bill' : 'OTC Medicine Issue/Bill'
@@ -1422,7 +1418,7 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
             <table style={{ borderCollapse: 'separate', borderSpacing: '6px 4px' }}>
               <thead>
                 <tr>
-                  {[['S NO', 30], ['Medicine Name', W.name + 26], ['Type', W.form], ['Instruction', W.instr], ['Qty', W.qty], ['Cost Rate', W.cost], ['Total Cost', W.tcost], ['Selling Price', W.price], ['Best Price', W.price], ['Disc', W.disc], ['Amount', W.amt], ['Batch No', W.batch], ['Exp Dt', W.exp], ['', 20]].map(([h, w]) => (
+                  {[['S NO', 30], ['Medicine Name', W.name + 26], ['Type', W.form], ['Qty', W.qty], ['Cost Rate', W.cost], ['Total Cost', W.tcost], ['Selling Price', W.price], ['Best Price', W.price], ['Amount', W.amt], ['Batch No', W.batch], ['Exp Dt', W.exp], ['', 20]].map(([h, w]) => (
                     <th key={String(h) || 'x'} style={{ ...head, width: w as number }}>
                       {h}
                     </th>
@@ -1449,9 +1445,6 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                         {!isReturn && <LookupBtn title="Look up a medicine" onClick={() => setPick({ kind: 'product', key: l.key })} />}
                       </td>
                       <td><Cell value={l.form} onChange={(v) => setLine(l.key, { form: v.toUpperCase() })} width={W.form} placeholder="TAB" label="Type" /></td>
-                      <td>
-                        <textarea className="ma-input" style={{ width: W.instr, height: 42, resize: 'vertical', fontSize: 11 }} value={l.instruction} placeholder="e.g. 1 x 3 for 5 days" aria-label="Instruction" onChange={(e) => setLine(l.key, { instruction: e.target.value })} />
-                      </td>
                       <td><Cell value={l.qty} onChange={(v) => setLine(l.key, { qty: v })} width={W.qty} right label="Qty" placeholder={l.max !== undefined ? `max ${l.max}` : undefined} /></td>
                       <td><Cell value={l.cost} onChange={(v) => setLine(l.key, { cost: v })} width={W.cost} right readOnly={readOnlyPrice} label="Cost Rate" /></td>
                       <td><Cell value={c2(c.totalCost)} width={W.tcost} right readOnly label="Total Cost" /></td>
@@ -1459,7 +1452,6 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                       <td>
                         <BestCell product={l.productId !== undefined ? products.find((x) => x.id === l.productId) : undefined} width={W.price} onUse={readOnlyPrice ? undefined : (b) => setLine(l.key, { price: c2(b), disc: '0.00' })} />
                       </td>
-                      <td><Cell value={l.disc} onChange={(v) => setLine(l.key, { disc: v })} width={W.disc} right readOnly={readOnlyPrice} label="Disc" /></td>
                       <td><Cell value={c2(c.amount)} width={W.amt} right readOnly label="Amount" /></td>
                       <td><Cell value={l.batch} onChange={(v) => setLine(l.key, { batch: v.toUpperCase() })} width={W.batch} placeholder="Batch no." label="Batch No" /></td>
                       <td><Cell value={l.expiry} onChange={(v) => setLine(l.key, { expiry: v })} width={W.exp} placeholder="dd-mm-yyyy" label="Exp Dt" /></td>
@@ -1471,7 +1463,7 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                 })}
                 <tr>
                   <td style={{ fontSize: 11 }}>SUM</td>
-                  <td colSpan={8} />
+                  <td colSpan={7} />
                   <td>
                     <Cell value={c2(gross)} width={W.amt} right readOnly label="SUM" />
                   </td>
@@ -1513,13 +1505,17 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                 <LookupBtn title="Pick how it is paid" onClick={() => setPick({ kind: 'payable' })} />
               </span>
             </Field>
-            <Field label="Pharma %">
-              <Input value={isReturn ? '0.00' : patient.pharma} onChange={(v) => setPatient({ ...patient, pharma: v })} width={75} readOnly={isReturn} style={{ textAlign: 'right' }} placeholder="Discount %" />
-            </Field>
-            <span />
-            <span className="ma-label" style={{ fontSize: 10 }}>
-              {isReturn ? 'Any bill discount is shared out on the return automatically.' : pharmaDisc ? `Discount ${amt(pharmaDisc)} off ${amt(gross)}` : 'Discount on the whole bill, e.g. 5'}
-            </span>
+            {isService && (
+              <>
+                <Field label="Pharma %">
+                  <Input value={patient.pharma} onChange={(v) => setPatient({ ...patient, pharma: v })} width={75} style={{ textAlign: 'right' }} placeholder="Discount %" />
+                </Field>
+                <span />
+                <span className="ma-label" style={{ fontSize: 10 }}>
+                  {pharmaDisc ? `Discount ${amt(pharmaDisc)} off ${amt(gross)}` : 'Discount on the whole bill, e.g. 5'}
+                </span>
+              </>
+            )}
             <Field label="Narration">
               <textarea className="ma-input" style={{ width: 200, height: 44, resize: 'vertical' }} value={patient.narration} placeholder={isReturn ? 'Why it is returned' : isService ? 'What was done (optional)' : 'Note on the bill (optional)'} aria-label="Narration" onChange={(e) => setPatient({ ...patient, narration: e.target.value })} />
             </Field>
