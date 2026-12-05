@@ -163,7 +163,78 @@ export function ensureSeeds(): void {
       if (name !== b.name) writeRow('branches', 0, b.id!, { ...b, name }, Date.now(), null)
     }
   })()
+  // Older deployments could save a branch without its cashier. Repair those
+  // once at startup; a branch with staff (or one deliberately marked as done)
+  // is left alone.
+  sql.transaction(() => {
+    for (const b of branches()) {
+      const done = ensureStarterCashier(b.id)
+      if (done) console.log(done)
+    }
+  })()
   seedStandardMedicineData()
+}
+
+/**
+ * Give a branch that has no staff its starter cashier (subgeo / 00nn). The
+ * marker prevents a cashier intentionally removed by an admin from being
+ * recreated on the next server restart.
+ */
+export function ensureStarterCashier(branchId: number, now = Date.now()): string | undefined {
+  const b = parse(getRow('branches', 0, branchId)) as (Branch & { id: number; starterCashier?: boolean }) | undefined
+  if (!b || b.starterCashier) return undefined
+  const mark = () => writeRow('branches', 0, b.id, { ...b, starterCashier: true } as unknown as Rec, now, null)
+  const password = b.number === HQ_NUMBER ? '0000' : String(b.number).padStart(4, '0')
+  const staff = users().filter((u) => u.branchId === b.id)
+  const cashier = staff.find((u) => u.username === 'subgeo')
+  if (cashier) {
+    // When an old branch was renumbered, its generated starter password may
+    // still be 00xx for its previous number. Restore the number-based default;
+    // leave any password outside the starter series exactly as the admin set it.
+    const starterPasswords = new Set(['0000', ...branches().map((branch) => String(branch.number).padStart(4, '0'))])
+    const hadAnotherStarterPassword = [...starterPasswords].some(
+      (candidate) => candidate !== password && safeEqual(hashPassword(cashier.salt, candidate), cashier.passHash),
+    )
+    if (hadAnotherStarterPassword) {
+      const collision = users().some(
+        (u) => u.id !== cashier.id && u.username === 'subgeo' && safeEqual(hashPassword(u.salt, password), u.passHash),
+      )
+      if (collision) {
+        mark()
+        return `${chemCode(b.number)}: starter password not reset because another subgeo account already uses ${password}`
+      }
+      const salt = crypto.randomBytes(8).toString('hex')
+      writeRow('users', 0, cashier.id, { ...cashier, salt, passHash: hashPassword(salt, password) } as unknown as Rec, now, null)
+      mark()
+      return `Cashier subgeo of ${chemCode(b.number)}: starter password restored to ${password}`
+    }
+    mark()
+    return undefined
+  }
+  // Preserve branches where the owner already created a named staff account.
+  if (staff.length) {
+    mark()
+    return undefined
+  }
+
+  // A shared username is safe only when each chemist's password identifies it.
+  if (users().some((u) => u.username === 'subgeo' && safeEqual(hashPassword(u.salt, password), u.passHash))) {
+    mark()
+    return `${chemCode(b.number)}: starter cashier not created because another subgeo account already uses ${password}`
+  }
+
+  const id = newServerId()
+  const salt = crypto.randomBytes(8).toString('hex')
+  writeRow(
+    'users',
+    0,
+    id,
+    { id, name: chemCode(b.number), username: 'subgeo', salt, passHash: hashPassword(salt, password), role: 'cashier', active: true, branchId: b.id } as unknown as Rec,
+    now,
+    null,
+  )
+  mark()
+  return `Cashier subgeo / ${password} → ${chemCode(b.number)}`
 }
 
 /** Seed the standard medicine groups (categories) and standard medicine names
@@ -359,6 +430,7 @@ syncRouter.post('/sync/push', requireAuth, (req, res) => {
   const changes = Array.isArray(req.body?.changes) ? (req.body.changes as Rec[]) : []
   const deletes = Array.isArray(req.body?.deletes) ? (req.body.deletes as Rec[]) : []
   const rejected: { t: string; id: string | number; reason: string; current: ReturnType<typeof toPulled> | null }[] = []
+  const newBranchIds: number[] = []
   const reject = (t: string, id: string | number, scope: number, reason: string) => {
     const row = getRow(t, scope, id)
     rejected.push({ t, id, reason, current: row ? toPulled(row) : null })
@@ -401,6 +473,7 @@ syncRouter.post('/sync/push', requireAuth, (req, res) => {
           next.code = existing.code
         }
         writeRow(t, scope, id, next, Math.max(ts, row?.ts ?? 0), user.id)
+        if (t === 'branches' && !existing) newBranchIds.push(Number(id))
         if (t === 'kv' && isLegacyKvKey(String(id))) legacyPushed = true
       }
       for (const d of deletes) {
@@ -418,6 +491,12 @@ syncRouter.post('/sync/push', requireAuth, (req, res) => {
         writeRow(t, scope, id, null, Math.max(Number(d.at) || Date.now(), row.ts), user.id)
       }
       if (legacyPushed) convertLegacyKv(branchId)
+      // Check only after every upload row has been accepted or rejected. This
+      // creates a starter cashier if an included staff record was refused.
+      for (const id of newBranchIds) {
+        const done = ensureStarterCashier(id)
+        if (done) console.log(done)
+      }
     })()
   } catch (e) {
     res.status(500).json({ error: e instanceof Error ? e.message : String(e) })
