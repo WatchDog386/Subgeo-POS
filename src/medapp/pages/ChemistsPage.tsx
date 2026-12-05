@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { db } from '../../db/db'
 import { logActivity } from '../../db/logs'
 import { saveStaff } from '../../db/staff'
 import { HQ_NUMBER, chemCode, cleanChemistName } from '../../db/seedData'
+import { hasAdminRights } from '../../db/syncSchema'
 import { api, syncNow, useSyncState } from '../../db/sync'
 import type { Branch, Product, Supplier, User } from '../../db/types'
 import { useSession } from '../../session'
@@ -79,6 +80,35 @@ export default function ChemistsPage() {
     const t = setInterval(() => void load(), 30_000)
     return () => clearInterval(t)
   }, [load])
+
+  // Repair chemists created before branch logins were automatic: any open
+  // chemist the server reports with no active cashier gets its own default
+  // "subgeo / 000n" login, so every branch can always be signed in to.
+  const repaired = useRef(new Set<number>())
+  useEffect(() => {
+    if (!user || !hasAdminRights(user.role) || !stats) return
+    const todo = stats.filter((b) => b.active && b.staff.length === 0 && !repaired.current.has(b.id))
+    if (!todo.length) return
+    void (async () => {
+      const created: string[] = []
+      for (const b of todo) {
+        repaired.current.add(b.id)
+        if ((await db.users.where('branchId').equals(b.id).count()) > 0) continue
+        const password = b.number === HQ_NUMBER ? '0000' : String(b.number).padStart(4, '0')
+        try {
+          await saveStaff({ name: chemCode(b.number), username: 'subgeo', password, role: 'cashier', branchId: b.id, active: true }, user)
+          created.push(`${chemCode(b.number)} → subgeo / ${password}`)
+        } catch {
+          // A name/password clash: leave it for the admin in User Management.
+        }
+      }
+      if (created.length) {
+        toast(`Cashier login created: ${created.join(' · ')}`)
+        await logActivity('settings', 'Created missing branch cashier logins', { detail: created.join(' · '), userId: user.id, userName: user.name })
+        void syncNow().then(() => void load())
+      }
+    })()
+  }, [user, stats, toast, load])
 
   // Figures for chemists the server hasn't reported yet (e.g. just created here).
   const rows: BranchStats[] = useMemo(

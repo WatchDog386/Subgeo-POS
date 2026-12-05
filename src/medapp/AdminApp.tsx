@@ -163,13 +163,13 @@ export default function AdminApp() {
       <header className="ma-header">
         <img className="ma-logo" src="/logo.png" alt="SUBGEO" />
         <span className="ma-version">{APP_VERSION}</span>
-        <div className="ma-welcome">
+        <Link to="/profile" className="ma-welcome" title="My profile — name, photo, password and activity" aria-label="My profile">
           <UsersIcon />
           <div>
             <div>Welcome</div>
             <div>{user.name.toUpperCase()}</div>
           </div>
-        </div>
+        </Link>
         <div className="ma-brand">
           <div className="ma-company">
             {defaults.companyName}
@@ -205,6 +205,9 @@ export default function AdminApp() {
         </span>
         <div className="ma-header-right">
           <SyncBadge />
+          <button type="button" className="ma-ibtn is-bare" title="My profile" aria-label="My profile" onClick={() => nav('/profile')}>
+            <UsersIcon size={18} />
+          </button>
           <button type="button" className="ma-ibtn is-bare" title="Messages" onClick={() => nav('/messages')}>
             <HeaderToolGlyph k="envelope" />
           </button>
