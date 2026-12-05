@@ -302,7 +302,9 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
         await logActivity('settings', `Chemist ${chemCode(n)} updated`, { detail: `${cleanName}${active ? '' : ' · closed'}`, userId, userName })
         toast(`${chemCode(n)} saved`)
       } else {
-        const branchId = await db.branches.add({ number: n, name: cleanName, location: location.trim(), phone: phone.trim(), active, createdAt: Date.now() })
+        const addedBranchId = await db.branches.add({ number: n, name: cleanName, location: location.trim(), phone: phone.trim(), active, createdAt: Date.now() })
+        if (typeof addedBranchId !== 'number') throw new Error('The chemist was not created; try again')
+        const branchId = addedBranchId as number
         const defaultPassword = String(n).padStart(4, '0')
         try {
           await saveStaff({ name: chemCode(n), username: 'subgeo', password: defaultPassword, role: 'cashier', branchId, active }, actor)
