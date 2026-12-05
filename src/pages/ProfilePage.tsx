@@ -1,20 +1,26 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { Download, History, MonitorSpeaker, Power, ShieldCheck, UserRound } from 'lucide-react'
+import { Download, History, MonitorSpeaker, Power, ShieldCheck, UserRound, Users } from 'lucide-react'
 import { db } from '../db/db'
 import { useSession } from '../session'
 import type { LogEntry, User } from '../db/types'
 import { Badge, PageHeader, errorText, useToast } from '../components/ui'
 import ChangePinForm from '../components/ChangePinForm'
 import { useInstall } from '../lib/installPrompt'
+import { hasAdminRights } from '../db/syncSchema'
+import StaffPage from './StaffPage'
 
-type SectionId = 'personal' | 'security' | 'activity'
+type SectionId = 'personal' | 'security' | 'activity' | 'staff'
 
 const SECTIONS: { id: SectionId; label: string; icon: typeof UserRound; iconClass: string }[] = [
   { id: 'personal', label: 'Personal information', icon: UserRound, iconClass: 'bg-sky-100 text-sky-600' },
   { id: 'security', label: 'Security', icon: ShieldCheck, iconClass: 'bg-amber-100 text-amber-600' },
   { id: 'activity', label: 'My activity', icon: History, iconClass: 'bg-violet-100 text-violet-600' },
 ]
+
+const ADMIN_SECTION: { id: SectionId; label: string; icon: typeof UserRound; iconClass: string } = {
+  id: 'staff', label: 'Staff & branch access', icon: Users, iconClass: 'bg-emerald-100 text-emerald-600',
+}
 
 const LOG_TONE: Record<string, 'slate' | 'green' | 'amber' | 'red' | 'blue'> = {
   auth: 'blue',
@@ -96,6 +102,9 @@ export default function ProfilePage() {
   const initials = useMemo(() => (user ? splitName(user.name).first.slice(0, 1).toUpperCase() : '?'), [user])
 
   if (!user || !draft) return null
+
+  const isAdmin = hasAdminRights(user.role)
+  const sections = isAdmin ? [...SECTIONS, ADMIN_SECTION] : SECTIONS
 
   const set = (k: keyof Draft, v: string) => {
     setDraft((d) => (d ? { ...d, [k]: v } : d))
@@ -184,6 +193,15 @@ export default function ProfilePage() {
     }
   }
 
+  if (section === 'staff' && isAdmin) {
+    return (
+      <div className="p-4 lg:p-6">
+        <PageHeader title="Profile" subtitle="Your account on this till — what shows on receipts and the activity log" />
+        <StaffPage embedded onBack={() => setSection('personal')} />
+      </div>
+    )
+  }
+
   return (
     <div className="p-4 lg:p-6">
       <PageHeader title="Profile" subtitle="Your account on this till — what shows on receipts and the activity log" />
@@ -212,7 +230,7 @@ export default function ProfilePage() {
 
           <div className="mb-2 px-1 text-[11px] font-bold uppercase tracking-wider text-slate-400">Menu</div>
           <div className="space-y-1">
-            {SECTIONS.map(({ id, label, icon: Icon, iconClass }) => (
+            {sections.map(({ id, label, icon: Icon, iconClass }) => (
               <button
                 key={id}
                 onClick={() => setSection(id)}

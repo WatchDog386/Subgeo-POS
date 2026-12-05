@@ -363,6 +363,8 @@ export interface DocLine {
   discPct?: number
   less?: number
   retail?: number
+  /** Whole-sale price set on a GRN line (cents). */
+  whole?: number
   /** Best Price set on this line (cents): the lowest the medicine may be sold for. */
   best?: number
   /** Supplier invoice in packs: packs received, pieces per pack, pieces sold at a time (qty = packs × perPack ÷ sellBy). */

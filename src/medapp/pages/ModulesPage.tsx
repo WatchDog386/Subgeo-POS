@@ -1110,6 +1110,12 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
             <Btn onClick={upload.pickStockReport} disabled={upload.busy} title="Upload a stock report XLS/XLSX exported from another chemist and receive its lines into stock">
               {upload.busy ? 'Reading CSV…' : 'Upload Stock Report (XLS/XLSX)'}
             </Btn>
+            {upload.hasDraft && (
+              <>
+                <Btn onClick={upload.resume} title="Resume the saved stock receive review">Resume saved upload</Btn>
+                <Btn onClick={upload.startFresh} title="Discard the saved review and choose a new upload">Start fresh</Btn>
+              </>
+            )}
           </span>
         )}
         {upload.element}

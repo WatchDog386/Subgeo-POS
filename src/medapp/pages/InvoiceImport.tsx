@@ -2,9 +2,10 @@
 // Reads full item details from supplier invoices, or names and quantities from
 // order documents; matches lines to existing medicines, then lets the buyer
 // review costs before receiving stock and filing the PDF on an MRN document.
-import { useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db } from '../../db/db'
+import { api } from '../../db/sync'
 import { logActivity } from '../../db/logs'
 import type { DocLine, DocRecord, Product, Supplier } from '../../db/types'
 import { toCents } from '../../lib/money'
@@ -26,8 +27,13 @@ export type ImportLine = {
   productId?: number
   /** Selling price of one unit (KES); blank = keep the current one / from the markup. */
   price: string
+  /** Whole-sale price per unit (KES); blank = keep the current branch price. */
+  whole: string
   /** Best Price (KES): the lowest it may be sold for; blank = keep / none. */
   best: string
+  priceTouched?: boolean
+  wholeTouched?: boolean
+  bestTouched?: boolean
   vat: boolean
   /** Pieces in one pack on the invoice, and how many pieces are sold at a time. */
   perPack: string
@@ -65,11 +71,79 @@ export type StockReportLine = {
   whole: string
   /** Best Price (lowest it may be sold for). */
   best: string
+  retailTouched?: boolean
+  wholeTouched?: boolean
+  bestTouched?: boolean
   /** Matched medicine; undefined = create a new one. */
   productId?: number
 }
 
+type InvoiceReviewForm = { vendor: string; invoiceNo: string; expense?: string; markup?: string; q: string; lines: ImportLine[] }
+type StockReviewForm = { vendor: string; invoiceNo: string; expense?: string; q: string; lines: StockReportLine[] }
+type UploadReview =
+  | { kind: 'invoice' | 'order'; file: { name: string; data: string }; inv: ParsedInvoice; form?: InvoiceReviewForm }
+  | { kind: 'stock'; file: { name: string; data: string }; stock: StockReportLine[]; form?: StockReviewForm }
+type SavedUploadReview =
+  | { kind: 'invoice' | 'order'; fileName: string; inv: ParsedInvoice; form?: InvoiceReviewForm }
+  | { kind: 'stock'; fileName: string; stock: StockReportLine[]; form?: StockReviewForm }
+type SavedUploadDraft = { version: 1; savedAt: number; review: SavedUploadReview }
+
+const UPLOAD_DRAFT_KEY = '_local:invoiceUploadDraft'
+const UPLOAD_DRAFT_FILE_KEY = '_local:invoiceUploadFile'
+const UPLOAD_DRAFT_EVENT = 'medapp:invoice-upload-draft-changed'
+
+function notifyUploadDraftChanged() {
+  window.dispatchEvent(new Event(UPLOAD_DRAFT_EVENT))
+}
+
 const norm = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim()
+
+export type HqPriceDefault = { sku: string; name: string; price: number; minPrice?: number; whole?: number }
+const HQ_PRICE_DEFAULTS_KEY = 'medapp:hq-price-defaults'
+
+export function useHqPriceDefaults(): HqPriceDefault[] {
+  const cached = useLiveQuery(async () => (await db.kv.get(HQ_PRICE_DEFAULTS_KEY))?.value as HqPriceDefault[] | undefined, [], undefined)
+  const [remote, setRemote] = useState<HqPriceDefault[]>()
+  useEffect(() => {
+    let live = true
+    void api<HqPriceDefault[]>('/price-defaults/hq')
+      .then((rows) => {
+        const usable = rows.filter((p) => p && p.sku && p.name && Number.isFinite(p.price) && p.price > 0)
+        if (!live) return
+        setRemote(usable)
+        void db.kv.put({ key: HQ_PRICE_DEFAULTS_KEY, value: usable }).catch(() => {})
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [])
+  return remote ?? cached ?? []
+}
+
+export function matchHqPrice(defaults: HqPriceDefault[], code: string | undefined, name: string): HqPriceDefault | undefined {
+  const c = (code ?? '').trim().toUpperCase()
+  if (c) {
+    const byCode = defaults.find((p) => p.sku.trim().toUpperCase() === c)
+    if (byCode) return byCode
+  }
+  const n = norm(name)
+  return n ? defaults.find((p) => norm(p.name) === n) : undefined
+}
+
+export function medicineDocFor(product: Product | undefined, docs: DocRecord[] | undefined): DocRecord | undefined {
+  if (!product || !docs) return undefined
+  const sku = product.sku.trim().toUpperCase()
+  const name = product.name.trim().toUpperCase()
+  return docs.find((d) => (d.values.docNo ?? '').trim().toUpperCase() === sku)
+    ?? docs.find((d) => (d.values.name ?? '').trim().toUpperCase() === name)
+}
+
+export function moneyFieldCents(value: string | undefined): number | undefined {
+  if (!value?.trim()) return undefined
+  const amount = Number(value.replace(/,/g, '').trim())
+  return Number.isFinite(amount) && amount > 0 ? Math.round(amount * 100) : undefined
+}
 
 /** Find the column index by trying several likely header names (case-insensitive). */
 function colIdx(headers: unknown[], ...names: string[]): number {
@@ -234,7 +308,7 @@ export async function receiveStockReport(input: {
       const values: Record<string, string> = {
         ...(doc?.values ?? { docNo: p!.sku, name: p!.name.toUpperCase(), type: 'S' }),
         uom: l.uom.trim().toUpperCase(),
-        whole: l.wholeCents !== undefined ? (l.wholeCents / 100).toFixed(2) : '',
+        whole: l.wholeCents !== undefined ? (l.wholeCents / 100).toFixed(2) : doc?.values.whole ?? '',
         cost: (l.costCents / 100).toFixed(2),
         retail: (p!.price / 100).toFixed(2),
       }
@@ -333,6 +407,7 @@ export async function receiveInvoice(input: {
     costCents: number
     /** New medicine: its selling price per unit. Matched: a new selling price (blank = keep). */
     priceCents?: number
+    wholeCents?: number
     bestCents?: number
     productId?: number
     vat: boolean
@@ -434,7 +509,14 @@ export async function receiveInvoice(input: {
         const docs = await db.docs.where('slug').equals('medicine').toArray()
         const code = p!.sku.trim().toUpperCase()
         const doc = docs.find((d) => (d.values.docNo ?? '').trim().toUpperCase() === code) ?? docs.find((d) => (d.values.name ?? '').trim().toUpperCase() === p!.name.trim().toUpperCase())
-        const values: Record<string, string> = { ...(doc?.values ?? { docNo: p!.sku, name: p!.name.toUpperCase(), type: 'S' }), packSize: String(l.perPack), sellBy: String(l.sellBy ?? 1), cost: (l.costCents / 100).toFixed(2), retail: (p!.price / 100).toFixed(2) }
+        const values: Record<string, string> = {
+          ...(doc?.values ?? { docNo: p!.sku, name: p!.name.toUpperCase(), type: 'S' }),
+          packSize: String(l.perPack),
+          sellBy: String(l.sellBy ?? 1),
+          cost: (l.costCents / 100).toFixed(2),
+          retail: (p!.price / 100).toFixed(2),
+          ...(l.wholeCents !== undefined ? { whole: (l.wholeCents / 100).toFixed(2) } : {}),
+        }
         if (doc) await db.docs.update(doc.id, { values, updatedAt: now })
         else await db.docs.add({ slug: 'medicine', docNo: p!.sku, values, createdAt: now, updatedAt: now, createdBy: input.userId } as unknown as DocRecord)
       }
@@ -466,14 +548,115 @@ export function useInvoiceUpload(onDone?: () => void) {
   const orderInput = useRef<HTMLInputElement | null>(null)
   const stockInput = useRef<HTMLInputElement | null>(null)
   const [busy, setBusy] = useState(false)
-  const [review, setReview] = useState<
-    | { kind: 'invoice' | 'order'; file: { name: string; data: string }; inv: ParsedInvoice }
-    | { kind: 'stock'; file: { name: string; data: string }; stock: StockReportLine[] }
-    | null
-  >(null)
-  const pick = () => invoiceInput.current?.click()
-  const pickOrder = () => orderInput.current?.click()
-  const pickStockReport = () => stockInput.current?.click()
+  const [review, setReview] = useState<UploadReview | null>(null)
+  const reviewRef = useRef<UploadReview | null>(null)
+  const [savedDraft, setSavedDraft] = useState<UploadReview | null>(null)
+  const [draftLoaded, setDraftLoaded] = useState(false)
+  const [draftPrompt, setDraftPrompt] = useState(false)
+  const replaceReview = (next: UploadReview | null) => {
+    reviewRef.current = next
+    setReview(next)
+  }
+  const saveReviewDraft = async (next: UploadReview, includeFile = false) => {
+    const savedReview: SavedUploadReview = next.kind === 'stock'
+      ? { kind: 'stock', fileName: next.file.name, stock: next.stock, form: next.form }
+      : { kind: next.kind, fileName: next.file.name, inv: next.inv, form: next.form }
+    const value: SavedUploadDraft = { version: 1, savedAt: Date.now(), review: savedReview }
+    await db.transaction('rw', db.kv, async () => {
+      if (includeFile) await db.kv.put({ key: UPLOAD_DRAFT_FILE_KEY, value: next.file })
+      await db.kv.put({ key: UPLOAD_DRAFT_KEY, value })
+    })
+    setSavedDraft(next)
+    notifyUploadDraftChanged()
+  }
+  const clearDraft = async () => {
+    await db.transaction('rw', db.kv, async () => {
+      await db.kv.delete(UPLOAD_DRAFT_KEY)
+      await db.kv.delete(UPLOAD_DRAFT_FILE_KEY)
+    })
+    setSavedDraft(null)
+    notifyUploadDraftChanged()
+  }
+  const refreshSavedDraft = async (prompt: boolean) => {
+    const [meta, fileRow] = await Promise.all([db.kv.get(UPLOAD_DRAFT_KEY), db.kv.get(UPLOAD_DRAFT_FILE_KEY)])
+    const value = meta?.value as SavedUploadDraft | undefined
+    const file = fileRow?.value as { name?: string; data?: string } | undefined
+    if (value?.version === 1 && value.review && file?.name && file.data) {
+      const restored = { ...value.review, file: { name: file.name, data: file.data } } as UploadReview
+      setSavedDraft(restored)
+      if (prompt && !reviewRef.current) setDraftPrompt(true)
+      return
+    }
+    setSavedDraft(null)
+    setDraftPrompt(false)
+  }
+  useEffect(() => {
+    let live = true
+    void (async () => {
+      try {
+        const [meta, fileRow] = await Promise.all([db.kv.get(UPLOAD_DRAFT_KEY), db.kv.get(UPLOAD_DRAFT_FILE_KEY)])
+        const value = meta?.value as SavedUploadDraft | undefined
+        const file = fileRow?.value as { name?: string; data?: string } | undefined
+        if (!live) return
+        if (value?.version === 1 && value.review && file?.name && file.data) {
+          const restored = { ...value.review, file: { name: file.name, data: file.data } } as UploadReview
+          setSavedDraft(restored)
+          setDraftPrompt(true)
+        } else if (meta || fileRow) {
+          await db.transaction('rw', db.kv, async () => {
+            await db.kv.delete(UPLOAD_DRAFT_KEY)
+            await db.kv.delete(UPLOAD_DRAFT_FILE_KEY)
+          })
+        }
+      } catch {
+        if (live) toast('Could not load the saved invoice review', 'error')
+      } finally {
+        if (live) setDraftLoaded(true)
+      }
+    })()
+    const onDraftChanged = () => {
+      void refreshSavedDraft(true).catch(() => {})
+    }
+    window.addEventListener(UPLOAD_DRAFT_EVENT, onDraftChanged)
+    return () => {
+      live = false
+      window.removeEventListener(UPLOAD_DRAFT_EVENT, onDraftChanged)
+    }
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const updateInvoiceForm = async (form: InvoiceReviewForm) => {
+    const current = reviewRef.current
+    if (!current || current.kind === 'stock') return
+    const next: UploadReview = { ...current, form }
+    replaceReview(next)
+    await saveReviewDraft(next)
+  }
+  const updateStockForm = async (form: StockReviewForm) => {
+    const current = reviewRef.current
+    if (!current || current.kind !== 'stock') return
+    const next: UploadReview = { ...current, form }
+    replaceReview(next)
+    await saveReviewDraft(next)
+  }
+  const resume = () => {
+    if (!savedDraft) return
+    replaceReview(savedDraft)
+    setDraftPrompt(false)
+  }
+  const startFresh = () => {
+    void clearDraft().then(() => setDraftPrompt(false)).catch(() => toast('Could not clear the saved upload', 'error'))
+  }
+  const chooseFile = (input: { current: HTMLInputElement | null }) => {
+    if (!draftLoaded) return toast('Checking for saved uploads — try again in a moment')
+    if (savedDraft) {
+      setDraftPrompt(true)
+      return
+    }
+    input.current?.click()
+  }
+  const pick = () => chooseFile(invoiceInput)
+  const pickOrder = () => chooseFile(orderInput)
+  const pickStockReport = () => chooseFile(stockInput)
   const onFile = async (f: File, kind: 'invoice' | 'order' | 'stock') => {
     const isPdf = /\.pdf$/i.test(f.name) || f.type === 'application/pdf'
     const isXls = /\.(xls|xlsx)$/i.test(f.name) || f.type.includes('spreadsheet') || f.type.includes('excel')
@@ -496,7 +679,9 @@ export function useInvoiceUpload(onDone?: () => void) {
           r.onerror = () => rej(r.error)
           r.readAsDataURL(f)
         })
-        setReview({ kind, file: { name: f.name, data }, inv })
+        const next: UploadReview = { kind, file: { name: f.name, data }, inv }
+        replaceReview(next)
+        await saveReviewDraft(next, true)
       } else {
         const buffer = await new Promise<ArrayBuffer>((res, rej) => {
           const r = new FileReader()
@@ -507,7 +692,9 @@ export function useInvoiceUpload(onDone?: () => void) {
         const data = String.fromCharCode(...new Uint8Array(buffer))
         const stock = parseStockReportXls(data)
         if (!stock.length) throw new Error('No usable rows found. The Excel sheet needs a "Product Name" column at minimum.')
-        setReview({ kind: 'stock', file: { name: f.name, data }, stock })
+        const next: UploadReview = { kind: 'stock', file: { name: f.name, data }, stock }
+        replaceReview(next)
+        await saveReviewDraft(next, true)
       }
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
@@ -520,6 +707,32 @@ export function useInvoiceUpload(onDone?: () => void) {
     if (f) void onFile(f, kind)
     e.target.value = ''
   }
+  const closeReview = () => {
+    replaceReview(null)
+    setDraftPrompt(!!savedDraft)
+  }
+  const finishReview = async () => {
+    try {
+      await clearDraft()
+      replaceReview(null)
+      onDone?.()
+    } catch {
+      toast('Received successfully, but the saved upload draft could not be cleared', 'error')
+      replaceReview(null)
+      onDone?.()
+    }
+  }
+  const hasReview = review !== null
+  const hasDraft = savedDraft !== null
+  useEffect(() => {
+    if (!busy && !hasReview && !hasDraft) return
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [busy, hasReview, hasDraft])
   const element = (
     <>
       <input ref={invoiceInput} type="file" accept="application/pdf,.pdf" style={{ display: 'none' }} onChange={changed('invoice')} />
@@ -530,32 +743,44 @@ export function useInvoiceUpload(onDone?: () => void) {
           inv={review.inv}
           file={review.file}
           orderDocument={review.kind === 'order'}
-          onClose={() => setReview(null)}
-          onDone={() => {
-            setReview(null)
-            onDone?.()
-          }}
+          initialForm={review.form}
+          onDraftChange={updateInvoiceForm}
+          onClose={closeReview}
+          onDone={() => void finishReview()}
         />
       )}
       {review?.kind === 'stock' && (
         <StockReportReview
           stock={review.stock}
           file={review.file}
-          onClose={() => setReview(null)}
-          onDone={() => {
-            setReview(null)
-            onDone?.()
-          }}
+          initialForm={review.form}
+          onDraftChange={updateStockForm}
+          onClose={closeReview}
+          onDone={() => void finishReview()}
         />
+      )}
+      {draftPrompt && savedDraft && !review && (
+        <Dialog title="Unfinished stock receive" onClose={() => setDraftPrompt(false)} width={460} footer={<Btn onClick={() => setDraftPrompt(false)}>Later</Btn>}>
+          <div className="ma-form" style={{ gridTemplateColumns: '1fr' }}>
+            <span className="ma-label">
+              <b>{savedDraft.file.name}</b> has not been received yet. Your review was saved on this chemist. Resume it or discard it and start fresh.
+            </span>
+            <span style={{ display: 'flex', gap: 8 }}>
+              <Btn onClick={resume}>Resume upload</Btn>
+              <Btn onClick={startFresh}>Start fresh</Btn>
+            </span>
+          </div>
+        </Dialog>
       )}
     </>
   )
-  return { pick, pickOrder, pickStockReport, busy, element }
+  return { pick, pickOrder, pickStockReport, busy, element, hasDraft: !!savedDraft && !review, resume, startFresh }
 }
 
-function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: ParsedInvoice; file: { name: string; data: string }; orderDocument: boolean; onClose: () => void; onDone: () => void }) {
+function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, onClose, onDone }: { inv: ParsedInvoice; file: { name: string; data: string }; orderDocument: boolean; initialForm?: InvoiceReviewForm; onDraftChange: (form: InvoiceReviewForm) => Promise<void>; onClose: () => void; onDone: () => void }) {
   const toast = useToast()
   const { user } = useSession()
+  const hqPrices = useHqPriceDefaults()
   // undefined until loaded, so lines are matched against the real list.
   const loaded = useLiveQuery(() => db.products.toArray(), [])
   const medDocs = useLiveQuery(() => db.docs.where('slug').equals('medicine').toArray(), [])
@@ -563,13 +788,13 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
   const suppliers = useLiveQuery(() => db.suppliers.toArray(), [], [] as Supplier[])
   const lastExpense = useLiveQuery(async () => (await db.docs.where('slug').equals('pur-grn-direct-invoice').toArray()).sort((a, b) => b.createdAt - a.createdAt)[0]?.values.expense ?? '', [], '')
   const savedMarkup = useLiveQuery(() => getKv<string>(MARKUP_KEY, ''), [], '')
-  const [vendor, setVendor] = useState(inv.supplier ?? '')
-  const [invoiceNo, setInvoiceNo] = useState(inv.docNo ?? '')
-  const [expense, setExpense] = useState<string>()
-  const [markup, setMarkup] = useState<string>()
-  const [q, setQ] = useState('')
+  const [vendor, setVendor] = useState(initialForm?.vendor ?? inv.supplier ?? '')
+  const [invoiceNo, setInvoiceNo] = useState(initialForm?.invoiceNo ?? inv.docNo ?? '')
+  const [expense, setExpense] = useState<string | undefined>(initialForm?.expense)
+  const [markup, setMarkup] = useState<string | undefined>(initialForm?.markup)
+  const [q, setQ] = useState(initialForm?.q ?? '')
   const [saving, setSaving] = useState(false)
-  const [lines, setLines] = useState<ImportLine[] | null>(null)
+  const [lines, setLines] = useState<ImportLine[] | null>(initialForm?.lines ?? null)
   const view = useReviewView('invoice-review')
   const markupV = markup ?? savedMarkup
   const expenseV = expense ?? lastExpense
@@ -596,9 +821,15 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
     setLines(
       inv.lines.map((l, i) => {
         const p = matchProduct(products, l.code, l.name)
+        const hq = matchHqPrice(hqPrices, l.code, l.name)
+        const medicineDoc = medicineDocFor(p, medDocs)
         const pk = packFor(p, l.name)
         const conv = pk.from !== 'medicine' && looksPerPack(p, Number(pk.perPack), l.unitPrice)
         const perUnitFactor = conv && p && Number(pk.perPack) > 1 && Number(pk.perPack) % pk.sellBy === 0 ? Number(pk.perPack) / pk.sellBy : 1
+        const retail = p?.price ? Math.round(p.price / perUnitFactor) : hq?.price
+        const best = p?.minPrice ? Math.round(p.minPrice / perUnitFactor) : hq?.minPrice
+        const localWhole = moneyFieldCents(medicineDoc?.values.whole)
+        const whole = localWhole ? Math.round(localWhole / perUnitFactor) : hq?.whole
         return {
           key: i,
           include: true,
@@ -607,8 +838,9 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
           qty: String(l.qty),
           cost: orderDocument ? '' : l.unitPrice.toFixed(2),
           productId: p?.id,
-          price: p && p.price > 0 ? (Math.round(p.price / perUnitFactor) / 100).toFixed(2) : '',
-          best: p?.minPrice && p.minPrice > 0 ? (Math.round(p.minPrice / perUnitFactor) / 100).toFixed(2) : '',
+          price: retail ? (retail / 100).toFixed(2) : '',
+          whole: whole ? (whole / 100).toFixed(2) : '',
+          best: best ? (best / 100).toFixed(2) : '',
           vat: p?.taxable ?? false,
           ...pk,
           convert: conv,
@@ -616,6 +848,13 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
       }),
     )
   }
+  useEffect(() => {
+    if (!lines) return
+    const timer = window.setTimeout(() => {
+      void onDraftChange({ vendor, invoiceNo, expense, markup, q, lines }).catch(() => toast('Could not save the upload draft', 'error'))
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [vendor, invoiceNo, expense, markup, q, lines]) // eslint-disable-line react-hooks/exhaustive-deps
   const list = lines ?? []
   const byId = useMemo(() => new Map(products.map((p) => [p.id!, p])), [products])
   const set = (key: number, patch: Partial<ImportLine>) => setLines((ls) => (ls ?? []).map((l) => (l.key === key ? { ...l, ...patch } : l)))
@@ -630,14 +869,34 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
   const priceOf = (l: ImportLine) => {
     if (l.price.trim()) return Number(l.price)
     const p = l.productId !== undefined ? byId.get(l.productId) : undefined
-    if (p) return Math.round(p.price / factorOf(l)) / 100
+    if (p?.price) return Math.round(p.price / factorOf(l)) / 100
+    const hq = matchHqPrice(hqPrices, l.code, l.name)
+    if (!l.priceTouched && hq?.price) return hq.price / 100
     return markupV.trim() ? priceFromMarkup(unitsOf(l).unitCost / 100, Number(markupV) || 0) : 0
   }
   /** The medicine's current Best Price per unit (cents), after any conversion. */
   const currentBest = (l: ImportLine) => {
     const p = l.productId !== undefined ? byId.get(l.productId) : undefined
-    return p?.minPrice ? Math.round(p.minPrice / factorOf(l)) : undefined
+    if (p?.minPrice) return Math.round(p.minPrice / factorOf(l))
+    return matchHqPrice(hqPrices, l.code, l.name)?.minPrice
   }
+
+  useEffect(() => {
+    if (!hqPrices.length) return
+    setLines((current) => current?.map((l) => {
+      const hq = matchHqPrice(hqPrices, l.code, l.name)
+      if (!hq) return l
+      const p = l.productId !== undefined ? byId.get(l.productId) : undefined
+      const medicineDoc = medicineDocFor(p, medDocs)
+      const hasLocalWhole = moneyFieldCents(medicineDoc?.values.whole) !== undefined
+      return {
+        ...l,
+        ...(!l.priceTouched && !p?.price && hq.price > 0 ? { price: (hq.price / 100).toFixed(2) } : {}),
+        ...(!l.wholeTouched && !hasLocalWhole && hq.whole ? { whole: (hq.whole / 100).toFixed(2) } : {}),
+        ...(!l.bestTouched && !p?.minPrice && hq.minPrice ? { best: (hq.minPrice / 100).toFixed(2) } : {}),
+      }
+    }) ?? null)
+  }, [hqPrices, byId, medDocs])
   const chosen = list.filter((l) => l.include)
   const linesSum = chosen.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.cost) || 0), 0)
   const newCount = chosen.filter((l) => l.productId === undefined).length
@@ -654,6 +913,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
       if (u.error) return toast(`${l.name}: ${u.error}`, 'error')
       if (orderDocument && (!AMOUNT.test(l.cost.trim()) || toCents(l.cost) <= 0)) return toast(`${l.name}: enter its Pack Cost from the supplier invoice before receiving`, 'error')
       if (l.price.trim() && (!AMOUNT.test(l.price.trim()) || toCents(l.price) <= 0)) return toast(`${l.name}: Selling Price must be an amount above 0`, 'error')
+      if (l.whole.trim() && (!AMOUNT.test(l.whole.trim()) || toCents(l.whole) <= 0)) return toast(`${l.name}: Whole Price must be an amount above 0`, 'error')
       if (l.productId === undefined && priceOf(l) <= 0) return toast(`${l.name} is new: type its selling price (per ${l.sellBy === 1 ? 'piece' : `${l.sellBy} pcs`}), or a Markup % for all new medicines`, 'error')
       // Best Price: an amount (not %), above 0, and not above the selling price.
       const sell = Math.round(priceOf(l) * 100)
@@ -689,6 +949,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
             qty: u.units,
             costCents: u.unitCost,
             priceCents: isNew ? toCents(String(priceOf(l))) : l.price.trim() ? toCents(l.price) : undefined,
+            wholeCents: l.whole.trim() ? toCents(l.whole) : undefined,
             bestCents: l.best.trim() ? toCents(l.best) : undefined,
             productId: l.productId,
             vat: l.vat,
@@ -723,10 +984,16 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
   const td: React.CSSProperties = { fontSize: 11, padding: '2px 4px', borderBottom: '1px solid #eee', whiteSpace: 'nowrap' }
   const small = (w: number, right = true): React.CSSProperties => ({ width: w, height: 19, fontSize: 11, textAlign: right ? 'right' : 'left', padding: '0 3px' })
   const bad = (on: boolean): React.CSSProperties => (on ? { borderColor: '#e57373', background: '#fff1f1' } : {})
+  const requestClose = async () => {
+    if (saving) return toast('Please wait until receiving finishes', 'error')
+    if (!confirm('Are you sure you want to close this page? Your upload will be saved so you can resume it later.')) return
+    if (lines) await onDraftChange({ vendor, invoiceNo, expense, markup, q, lines })
+    onClose()
+  }
   return (
-    <Dialog title={`Upload ${orderDocument ? 'Order Document' : 'Supplier Invoice'} — ${file.name}`} onClose={onClose} width={1320} sizable="invoice-review" fullScreenByDefault>
+    <Dialog title={`Upload ${orderDocument ? 'Order Document' : 'Supplier Invoice'} — ${file.name}`} onClose={() => void requestClose()} width={1320} sizable="invoice-review" fullScreenByDefault>
       <div style={{ display: 'flex', gap: 18, alignItems: 'center', flexWrap: 'wrap' }}>
-        <Btn onClick={onClose} title="Back to Pur/GRN (Direct Invoice) without receiving">
+        <Btn onClick={() => void requestClose()} title="Close this review and resume it later">
           ◀ Back
         </Btn>
         <label className="ma-label">
@@ -794,6 +1061,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
               <th style={th}>Amount</th>
               <th style={th} title="Cost of one selling unit = Pack Cost ÷ units in a pack">Cost of 1</th>
               <th style={th} title="Prefilled from this medicine's saved selling price; edit it here if it should change">Selling Price</th>
+              <th style={th} title="Prefilled from this chemist's saved whole-sale price, or HQ default for a new medicine">Whole Price</th>
               <th style={th} title="Lowest price one unit may be sold for (KES)">Best Price</th>
               <th style={th}>VAT</th>
             </tr>
@@ -858,9 +1126,20 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
                       style={{ ...small(62), ...(sell > 0 && u.unitCost > 0 && sell * 100 < u.unitCost ? { color: '#c00' } : {}) }}
                       value={l.price}
                       placeholder={sell ? sell.toFixed(2) : 'price'}
-                      onChange={(e) => set(l.key, { price: e.target.value })}
+                      onChange={(e) => set(l.key, { price: e.target.value, priceTouched: true })}
                       aria-label={`Selling price ${l.name}`}
                       title={p ? `Saved selling price ${(p.price / 100).toFixed(2)}${f > 1 ? ` per pack = ${(Math.round(p.price / f) / 100).toFixed(2)} per unit` : ' per unit'} — edit this value if it should change` : 'Selling price of one unit (blank = cost of 1 + markup)'}
+                    />
+                  </td>
+                  <td style={td}>
+                    <input
+                      className="ma-input"
+                      style={small(62)}
+                      value={l.whole}
+                      placeholder="optional"
+                      onChange={(e) => set(l.key, { whole: e.target.value, wholeTouched: true })}
+                      aria-label={`Whole-sale price ${l.name}`}
+                      title="This whole-sale price is saved for this chemist"
                     />
                   </td>
                   <td style={td}>
@@ -869,7 +1148,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
                       style={{ ...small(62), background: '#fff8d6', ...bad(bestN !== undefined && sell > 0 && bestN > sell) }}
                       value={l.best}
                       placeholder={cb !== undefined ? (cb / 100).toFixed(2) : 'lowest'}
-                      onChange={(e) => set(l.key, { best: e.target.value })}
+                      onChange={(e) => set(l.key, { best: e.target.value, bestTouched: true })}
                       aria-label={`Best Price ${l.name}`}
                       title="Lowest price one unit may be sold for (KES, not %)"
                     />
@@ -891,7 +1170,7 @@ function InvoiceReview({ inv, file, orderDocument, onClose, onDone }: { inv: Par
       </div>
       </div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
-        <Btn onClick={onClose}>◀ Back</Btn>
+        <Btn onClick={() => void requestClose()}>◀ Back</Btn>
         <Btn onClick={() => void receive()} disabled={saving || !loaded || !medDocs || !chosen.length}>
           {saving ? 'Receiving…' : !loaded || !medDocs ? 'Matching…' : `Receive ${chosen.length} line(s) into stock`}
         </Btn>
@@ -949,33 +1228,70 @@ function ViewControls({ view }: { view: ReturnType<typeof useReviewView> }) {
 }
 
 /** Review and receive a stock report Excel imported from another chemist. */
-function StockReportReview({ stock, file, onClose, onDone }: { stock: StockReportLine[]; file: { name: string; data: string }; onClose: () => void; onDone: () => void }) {
+function StockReportReview({ stock, file, initialForm, onDraftChange, onClose, onDone }: { stock: StockReportLine[]; file: { name: string; data: string }; initialForm?: StockReviewForm; onDraftChange: (form: StockReviewForm) => Promise<void>; onClose: () => void; onDone: () => void }) {
   const view = useReviewView('stock-report-review')
   const toast = useToast()
   const { user } = useSession()
+  const hqPrices = useHqPriceDefaults()
   const loaded = useLiveQuery(() => db.products.toArray(), [])
+  const medDocs = useLiveQuery(() => db.docs.where('slug').equals('medicine').toArray(), [])
   const suppliers = useLiveQuery(() => db.suppliers.toArray(), [], [] as Supplier[])
   const lastExpense = useLiveQuery(async () => (await db.docs.where('slug').equals('pur-grn-direct-invoice').toArray()).sort((a, b) => b.createdAt - a.createdAt)[0]?.values.expense ?? '', [], '')
   const products = loaded ?? []
   const byId = useMemo(() => new Map(products.map((p) => [p.id!, p])), [products])
-  const [vendor, setVendor] = useState('')
-  const [invoiceNo, setInvoiceNo] = useState('')
-  const [expense, setExpense] = useState<string>()
-  const [q, setQ] = useState('')
+  const [vendor, setVendor] = useState(initialForm?.vendor ?? '')
+  const [invoiceNo, setInvoiceNo] = useState(initialForm?.invoiceNo ?? '')
+  const [expense, setExpense] = useState<string | undefined>(initialForm?.expense)
+  const [q, setQ] = useState(initialForm?.q ?? '')
   const [saving, setSaving] = useState(false)
-  const [lines, setLines] = useState<StockReportLine[] | null>(null)
+  const [lines, setLines] = useState<StockReportLine[] | null>(initialForm?.lines ?? null)
   const expenseV = expense ?? lastExpense
 
-  if (lines === null && loaded) {
+  if (lines === null && loaded && medDocs) {
     setLines(
       stock.map((l) => {
         const p = matchProduct(products, l.code, l.name)
-        return { ...l, productId: p?.id }
+        const hq = matchHqPrice(hqPrices, l.code, l.name)
+        const doc = medicineDocFor(p, medDocs)
+        // Imported report prices belong to the sending chemist. Use the
+        // receiving branch's values, then HQ defaults for missing local prices.
+        const retail = p?.price || hq?.price
+        const whole = moneyFieldCents(doc?.values.whole) ?? hq?.whole
+        const best = p?.minPrice || hq?.minPrice
+        return {
+          ...l,
+          productId: p?.id,
+          retail: retail ? (retail / 100).toFixed(2) : '',
+          whole: whole ? (whole / 100).toFixed(2) : '',
+          best: best ? (best / 100).toFixed(2) : '',
+        }
       }),
     )
   }
   const list = lines ?? []
   const set = (key: number, patch: Partial<StockReportLine>) => setLines((ls) => (ls ?? []).map((l) => (l.key === key ? { ...l, ...patch } : l)))
+  useEffect(() => {
+    if (!hqPrices.length) return
+    setLines((current) => current?.map((l) => {
+      const hq = matchHqPrice(hqPrices, l.code, l.name)
+      if (!hq) return l
+      const p = l.productId !== undefined ? byId.get(l.productId) : undefined
+      const doc = medicineDocFor(p, medDocs)
+      return {
+        ...l,
+        ...(!l.retailTouched && !p?.price && hq.price ? { retail: (hq.price / 100).toFixed(2) } : {}),
+        ...(!l.wholeTouched && !moneyFieldCents(doc?.values.whole) && hq.whole ? { whole: (hq.whole / 100).toFixed(2) } : {}),
+        ...(!l.bestTouched && !p?.minPrice && hq.minPrice ? { best: (hq.minPrice / 100).toFixed(2) } : {}),
+      }
+    }) ?? null)
+  }, [hqPrices, byId, medDocs])
+  useEffect(() => {
+    if (!lines) return
+    const timer = window.setTimeout(() => {
+      void onDraftChange({ vendor, invoiceNo, expense, q, lines }).catch(() => toast('Could not save the upload draft', 'error'))
+    }, 250)
+    return () => window.clearTimeout(timer)
+  }, [vendor, invoiceNo, expense, q, lines]) // eslint-disable-line react-hooks/exhaustive-deps
   const chosen = list.filter((l) => l.include)
   const AMOUNT = /^\d+(\.\d{0,2})?$/
 
@@ -1034,10 +1350,16 @@ function StockReportReview({ stock, file, onClose, onDone }: { stock: StockRepor
   const td: React.CSSProperties = { fontSize: 11, padding: '2px 4px', borderBottom: '1px solid #eee', whiteSpace: 'nowrap' }
   const small = (w: number, right = true): React.CSSProperties => ({ width: w, height: 19, fontSize: 11, textAlign: right ? 'right' : 'left', padding: '0 3px' })
   const shown = list.filter((l) => !q.trim() || `${l.code} ${l.name}`.toUpperCase().includes(q.trim().toUpperCase()))
+  const requestClose = async () => {
+    if (saving) return toast('Please wait until receiving finishes', 'error')
+    if (!confirm('Are you sure you want to close this page? Your upload will be saved so you can resume it later.')) return
+    if (lines) await onDraftChange({ vendor, invoiceNo, expense, q, lines })
+    onClose()
+  }
   return (
-    <Dialog title={`Upload Stock Report — ${file.name}`} onClose={onClose} width={1400} sizable="stock-report-review">
+    <Dialog title={`Upload Stock Report — ${file.name}`} onClose={() => void requestClose()} width={1400} sizable="stock-report-review">
       <div style={{ display: 'flex', gap: 18, alignItems: 'center', flexWrap: 'wrap' }}>
-        <Btn onClick={onClose} title="Back to Pur/GRN (Direct Invoice) without receiving">
+        <Btn onClick={() => void requestClose()} title="Close this review and resume it later">
           ◀ Back
         </Btn>
         <label className="ma-label">
@@ -1118,7 +1440,7 @@ function StockReportReview({ stock, file, onClose, onDone }: { stock: StockRepor
                       className="ma-input"
                       style={{ ...small(62), ...(l.retail.trim() && !AMOUNT.test(l.retail.trim()) ? { color: '#c00' } : {}) }}
                       value={l.retail}
-                      onChange={(e) => set(l.key, { retail: e.target.value })}
+                      onChange={(e) => set(l.key, { retail: e.target.value, retailTouched: true })}
                       placeholder="0.00"
                       aria-label={`Retail Price ${l.name}`} />
                   </td>
@@ -1127,7 +1449,7 @@ function StockReportReview({ stock, file, onClose, onDone }: { stock: StockRepor
                       className="ma-input"
                       style={{ ...small(62), ...(l.whole.trim() && !AMOUNT.test(l.whole.trim()) ? { color: '#c00' } : {}) }}
                       value={l.whole}
-                      onChange={(e) => set(l.key, { whole: e.target.value })}
+                      onChange={(e) => set(l.key, { whole: e.target.value, wholeTouched: true })}
                       placeholder="0.00"
                       aria-label={`Whole Price ${l.name}`} />
                   </td>
@@ -1136,7 +1458,7 @@ function StockReportReview({ stock, file, onClose, onDone }: { stock: StockRepor
                       className="ma-input"
                       style={{ ...small(62), ...(l.best.trim() && !AMOUNT.test(l.best.trim()) ? { color: '#c00' } : {}) }}
                       value={l.best}
-                      onChange={(e) => set(l.key, { best: e.target.value })}
+                      onChange={(e) => set(l.key, { best: e.target.value, bestTouched: true })}
                       placeholder="lowest"
                       aria-label={`Best Price ${l.name}`} />
                   </td>
@@ -1169,7 +1491,7 @@ function StockReportReview({ stock, file, onClose, onDone }: { stock: StockRepor
         </datalist>
       </div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
-        <Btn onClick={onClose}>◀ Back</Btn>
+        <Btn onClick={() => void requestClose()}>◀ Back</Btn>
         <Btn onClick={() => void receive()} disabled={saving || !loaded || !chosen.length}>
           {saving ? 'Receiving…' : !loaded ? 'Matching…' : `Receive ${chosen.length} line(s) into stock`}
         </Btn>

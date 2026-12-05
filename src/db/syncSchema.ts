@@ -21,7 +21,7 @@ export const V3_TABLES = new Set<string>([
 export const COUNTER_FIELDS: Record<string, string[]> = { products: ['stock'], customers: ['balance'] }
 
 /** kv keys shared by all chemists. Everything else in kv belongs to the chemist. */
-export const GLOBAL_KV_KEYS = new Set(['settings', 'medapp:defaults'])
+export const GLOBAL_KV_KEYS = new Set(['settings', 'medapp:defaults', 'medapp:hq-price-defaults'])
 /** kv keys that never leave the device. */
 export const isLocalKvKey = (key: string) => key.startsWith('_local:')
 /** kv keys holding running document numbers — merged with max() so numbers never go backwards. */

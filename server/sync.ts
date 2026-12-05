@@ -529,6 +529,37 @@ syncRouter.get('/admin/products', requireAuth, requireOwner, (req, res) => {
   res.json(listTable<Product>('products', branchId).sort((a, b) => a.name.localeCompare(b.name)))
 })
 
+/** HQ medicine prices are defaults only; each chemist saves its own editable prices. */
+syncRouter.get('/price-defaults/hq', requireAuth, (_req, res) => {
+  const hq = listTable<Branch>('branches', 0).find((b) => b.number === HQ_NUMBER)
+  if (!hq?.id) {
+    res.json([])
+    return
+  }
+  const docs = listTable<Rec>('docs', hq.id).filter((d) => d.slug === 'medicine')
+  const defaults = listTable<Product>('products', hq.id)
+    .filter((p) => p.archivedAt === undefined && !/^SRV-/i.test(p.sku) && p.price > 0)
+    .map((p) => {
+      const code = p.sku.trim().toUpperCase()
+      const name = p.name.trim().toUpperCase()
+      const doc = docs.find((d) => {
+        const v = (d.values ?? {}) as Record<string, string>
+        return (v.docNo ?? '').trim().toUpperCase() === code || (v.name ?? '').trim().toUpperCase() === name
+      })
+      const v = (doc?.values ?? {}) as Record<string, string>
+      const wholeKes = Number(String(v.whole ?? '').replace(/,/g, '').trim())
+      return {
+        sku: p.sku,
+        name: p.name,
+        price: p.price,
+        ...(p.minPrice !== undefined ? { minPrice: p.minPrice } : {}),
+        ...(Number.isFinite(wholeKes) && wholeKes > 0 ? { whole: Math.round(wholeKes * 100) } : {}),
+      }
+    })
+    .sort((a, b) => a.name.localeCompare(b.name))
+  res.json(defaults)
+})
+
 /** All suppliers (global list) for filtering what stock to transfer. */
 syncRouter.get('/admin/suppliers', requireAuth, requireOwner, (_req, res) => {
   res.json(listTable<Supplier>('suppliers', 0).sort((a, b) => a.name.localeCompare(b.name)))

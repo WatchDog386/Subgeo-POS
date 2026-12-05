@@ -22,7 +22,7 @@ const PERM_COLS: { key: Permission; label: string }[] = [
 
 const ROLES: Role[] = ['owner', 'manager', 'cashier']
 
-export default function StaffPage() {
+export default function StaffPage({ embedded = false, onBack }: { embedded?: boolean; onBack?: () => void } = {}) {
   const users = useLiveQuery(() => db.users.toArray(), [], [] as User[])
   const { user: me, branches } = useSession()
   const chem = (id?: number) => chemCode(branches.find((b) => b.id === id)?.number) || 'All chemists'
@@ -64,7 +64,7 @@ export default function StaffPage() {
   }
 
   return (
-    <div className="mx-auto max-w-[1600px] space-y-4 p-4 lg:p-6">
+    <div className={embedded ? 'space-y-4' : 'mx-auto max-w-[1600px] space-y-4 p-4 lg:p-6'}>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <span className="grid h-11 w-11 place-items-center rounded-xl bg-mc-navy text-white"><Users size={20} /></span>
@@ -76,9 +76,12 @@ export default function StaffPage() {
             <p className="mt-0.5 text-sm text-mc-muted">Manage sign-in accounts, which chemist each person works in, and cashier activity.</p>
           </div>
         </div>
-        <button className="mc-btn-primary h-10 px-4" onClick={() => setEdit({ role: 'cashier', active: true, branchId: branches.find((b) => b.active)?.id })}>
-          <Plus size={16} /> Add staff member
-        </button>
+        <div className="flex gap-2">
+          {onBack && <button className="btn-ghost h-10 px-4" onClick={onBack}>Back to profile</button>}
+          <button className="mc-btn-primary h-10 px-4" onClick={() => setEdit({ role: 'cashier', active: true, branchId: branches.find((b) => b.active)?.id })}>
+            <Plus size={16} /> Add staff member
+          </button>
+        </div>
       </header>
 
       <section className="grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="Team overview">

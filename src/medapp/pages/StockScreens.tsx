@@ -15,7 +15,7 @@ import { EyeIcon } from '../icons'
 import { Btn, Check, DateField, Dialog, Grid, IBtn, Input, PickList, Select } from '../ui'
 import { Cell, DeleteX, Field, LookupBtn, RefreshGlyph, SubTabs, c2, head, n, openSms, panel, printSheet, useEntryKeys } from './EntryScreens'
 import { ProductLookup } from './ProductLookup'
-import { useInvoiceUpload } from './InvoiceImport'
+import { matchHqPrice, medicineDocFor, moneyFieldCents, useHqPriceDefaults, useInvoiceUpload } from './InvoiceImport'
 
 const GRN = 'pur-grn-direct-invoice'
 export const ADJUST_MINUS = 'stock-adjust-minus'
@@ -114,7 +114,7 @@ export async function shortfall(lines: DocLine[], previous: DocLine[] | undefine
 }
 
 /* ══════════════════════ Pur/GRN (Direct Invoice) ══════════════════════════ */
-type GLine = { key: string; productId?: number; name: string; code: string; qty: string; rate: string; discPct: string; less: string; vatPct: string; expiry: string; batch: string; retail: string; best: string }
+type GLine = { key: string; productId?: number; name: string; code: string; qty: string; rate: string; discPct: string; less: string; vatPct: string; expiry: string; batch: string; retail: string; whole: string; best: string; retailTouched?: boolean; wholeTouched?: boolean; bestTouched?: boolean }
 
 function gCalc(l: GLine) {
   const qty = n(l.qty)
@@ -126,7 +126,7 @@ function gCalc(l: GLine) {
   const net = Math.max(0, gross - discAmt - less)
   const vatPct = Math.max(0, n(l.vatPct))
   const vat = Math.round((net * vatPct) / 100)
-  return { qty, rate, gross, discPct, discAmt, less, net, vatPct, vat, total: net + vat, unitCost: qty > 0 ? Math.round(net / qty) : 0, retail: l.retail.trim() ? toCents(l.retail) : 0, best: l.best.trim() ? toCents(l.best) : undefined }
+  return { qty, rate, gross, discPct, discAmt, less, net, vatPct, vat, total: net + vat, unitCost: qty > 0 ? Math.round(net / qty) : 0, retail: l.retail.trim() ? toCents(l.retail) : 0, whole: l.whole.trim() ? toCents(l.whole) : undefined, best: l.best.trim() ? toCents(l.best) : undefined }
 }
 
 const GRN_STATUS = ['GOOD RECEIVED', 'PARTLY RECEIVED', 'ON HOLD']
@@ -136,12 +136,14 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
   const toast = useToast()
   const { user } = useSession()
   const d = useMedDefaults()
+  const hqPrices = useHqPriceDefaults()
   const products = useLiveQuery(() => db.products.filter((p) => !/^SRV-/i.test(p.sku) && p.archivedAt === undefined).toArray(), [], [] as Product[])
+  const medicineDocs = useLiveQuery(() => db.docs.where('slug').equals('medicine').toArray(), [], [] as DocRecord[])
   const suppliers = useLiveQuery(() => db.suppliers.toArray(), [], [] as Supplier[])
   const register = useLiveQuery(() => db.docs.where('slug').equals(GRN).toArray(), [], [] as DocRecord[])
   const upload = useInvoiceUpload(onClose)
   const [tab, setTab] = useState<'vendor' | 'product'>('vendor')
-  const blank = (): GLine => ({ key: `${Date.now()}-${Math.random()}`, name: '', code: '', qty: '0.0', rate: '', discPct: '0.0', less: '0.0', vatPct: '0.0', expiry: '', batch: '', retail: '', best: '' })
+  const blank = (): GLine => ({ key: `${Date.now()}-${Math.random()}`, name: '', code: '', qty: '0.0', rate: '', discPct: '0.0', less: '0.0', vatPct: '0.0', expiry: '', batch: '', retail: '', whole: '', best: '' })
   const [v, setV] = useState({ location: '', docNo: '', date: dmy(Date.now(), '/'), status: 'GOOD RECEIVED', receivedBy: '', vendor: '', phone: '', address: '', email: '', invoice: '', expense: '' })
   const [lines, setLines] = useState<GLine[]>([blank()])
   const [lineSearch, setLineSearch] = useState('')
@@ -176,7 +178,10 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
         const p = l.productId !== undefined ? await db.products.get(l.productId) : undefined
         // Lines from an uploaded invoice keep the unit cost in "cost" and no discount detail.
         const typed = l.discPct !== undefined || l.retail !== undefined
-        ls.push({ key: `e${i}`, productId: l.productId, name: l.name, code: l.sku ?? '', qty: String(l.qty), rate: c2(typed ? l.rate : l.cost), discPct: String(l.discPct ?? 0), less: c2(l.less ?? 0), vatPct: String(l.vatPct ?? 0), expiry: l.expiry ?? '', batch: l.batch ?? '', retail: c2(l.retail ?? p?.price ?? 0), best: l.best ? c2(l.best) : p?.minPrice ? c2(p.minPrice) : '' })
+        const medicineDoc = medicineDocFor(p, medicineDocs)
+        const hq = matchHqPrice(hqPrices, l.sku, l.name)
+        const whole = l.whole ?? moneyFieldCents(medicineDoc?.values.whole) ?? hq?.whole
+        ls.push({ key: `e${i}`, productId: l.productId, name: l.name, code: l.sku ?? '', qty: String(l.qty), rate: c2(typed ? l.rate : l.cost), discPct: String(l.discPct ?? 0), less: c2(l.less ?? 0), vatPct: String(l.vatPct ?? 0), expiry: l.expiry ?? '', batch: l.batch ?? '', retail: c2(l.retail ?? p?.price ?? hq?.price ?? 0), whole: whole ? c2(whole) : '', best: l.best ? c2(l.best) : p?.minPrice ? c2(p.minPrice) : hq?.minPrice ? c2(hq.minPrice) : '' })
       }
       setLines(ls.length ? ls : [blank()])
     })
@@ -199,14 +204,35 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
   const takeProduct = (key: string, p: Product) => {
     if (lines.some((l) => l.key !== key && l.productId === p.id)) return toast(`${p.name} is already on this GRN — change its Qty`, 'error')
     const cur = lines.find((l) => l.key === key)
-    setLine(key, { productId: p.id, name: p.name, code: p.sku, rate: cur?.rate || c2(p.cost), retail: c2(p.price), best: p.minPrice ? c2(p.minPrice) : '', vatPct: cur && n(cur.vatPct) ? cur.vatPct : p.taxable ? '16' : '0.0', qty: cur && n(cur.qty) > 0 ? cur.qty : '1' })
+    const localDoc = medicineDocFor(p, medicineDocs)
+    const hq = matchHqPrice(hqPrices, p.sku, p.name)
+    const localWhole = moneyFieldCents(localDoc?.values.whole)
+    setLine(key, { productId: p.id, name: p.name, code: p.sku, rate: cur?.rate || c2(p.cost), retail: c2(p.price || hq?.price || 0), whole: localWhole ? c2(localWhole) : hq?.whole ? c2(hq.whole) : '', best: p.minPrice ? c2(p.minPrice) : hq?.minPrice ? c2(hq.minPrice) : '', retailTouched: false, wholeTouched: false, bestTouched: false, vatPct: cur && n(cur.vatPct) ? cur.vatPct : p.taxable ? '16' : '0.0', qty: cur && n(cur.qty) > 0 ? cur.qty : '1' })
   }
   const typedName = (key: string, name: string) => {
     const t = name.trim().toUpperCase()
     const p = products.find((x) => x.name.toUpperCase() === t || `${x.name} [${x.sku}]`.toUpperCase() === t)
     if (p) takeProduct(key, p)
-    else setLine(key, { name, productId: undefined })
+    else {
+      const hq = matchHqPrice(hqPrices, undefined, name)
+      setLine(key, { name, productId: undefined, code: hq?.sku ?? '', retail: hq?.price ? c2(hq.price) : '', whole: hq?.whole ? c2(hq.whole) : '', best: hq?.minPrice ? c2(hq.minPrice) : '', retailTouched: false, wholeTouched: false, bestTouched: false })
+    }
   }
+  useEffect(() => {
+    if (!hqPrices.length) return
+    setLines((current) => current.map((l) => {
+      if (l.productId !== undefined) return l
+      const hq = matchHqPrice(hqPrices, l.code, l.name)
+      if (!hq) return l
+      return {
+        ...l,
+        code: l.code || hq.sku,
+        ...(!l.retailTouched && hq.price > 0 ? { retail: c2(hq.price) } : {}),
+        ...(!l.wholeTouched && hq.whole ? { whole: c2(hq.whole) } : {}),
+        ...(!l.bestTouched && hq.minPrice ? { best: c2(hq.minPrice) } : {}),
+      }
+    }))
+  }, [hqPrices])
   const pickVendor = (name: string) => {
     const s = suppliers.find((x) => x.name.toUpperCase() === name.toUpperCase())
     setV((x) => ({ ...x, vendor: name.toUpperCase(), phone: x.phone || s?.contactPhone || s?.phone || '', address: x.address || s?.address || s?.notes || '', email: x.email || s?.email || '' }))
@@ -236,6 +262,7 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
       const p = l.productId !== undefined ? products.find((x) => x.id === l.productId) : undefined
       if (!p && c.retail <= 0) return (setTab('product'), toast(`${l.name} is a new medicine: enter its Selling Price`, 'error'))
       if (l.retail.trim() && !/^\d+(\.\d{0,2})?$/.test(l.retail.trim())) return (setTab('product'), toast(`${l.name}: Selling Price must be an amount, e.g. 150.00`, 'error'))
+      if (l.whole.trim() && (!/^\d+(\.\d{0,2})?$/.test(l.whole.trim()) || c.whole === undefined || c.whole <= 0)) return (setTab('product'), toast(`${l.name}: Whole Price must be an amount above 0`, 'error'))
       if (l.best.trim() && !/^\d+(\.\d{0,2})?$/.test(l.best.trim())) return (setTab('product'), toast(`${l.name}: Best Price must be an amount in KES, e.g. 120.00 (not a %)`, 'error'))
       if (c.best !== undefined && c.best <= 0) return (setTab('product'), toast(`${l.name}: Best Price must be above 0 (leave it blank for none)`, 'error'))
       const sell = c.retail || p?.price || 0
@@ -301,7 +328,17 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
             pid = (await db.products.add({ sku, barcode: sku, name: l.name.trim().toUpperCase(), fitment: [], cost: c.unitCost, price: c.retail, minPrice: c.best, stock: 0, reorderLevel: 0, supplierId: supplier?.id, taxable: c.vatPct > 0, serialized: false, trackStock: true, active: true, createdAt: Date.now(), updatedAt: Date.now() } as Product)) as number
           }
           const p = (await db.products.get(pid))!
-          docLines.push({ productId: pid, name: p.name, sku: p.sku, qty: c.qty, cost: c.unitCost, rate: c.rate, vatPct: c.vatPct, vat: c.vat, discount: c.discAmt + c.less, total: c.total, batch: l.batch.trim().toUpperCase() || undefined, expiry: l.expiry.trim() || undefined, discPct: c.discPct, less: c.less, retail: c.retail || undefined, best: c.best })
+          docLines.push({ productId: pid, name: p.name, sku: p.sku, qty: c.qty, cost: c.unitCost, rate: c.rate, vatPct: c.vatPct, vat: c.vat, discount: c.discAmt + c.less, total: c.total, batch: l.batch.trim().toUpperCase() || undefined, expiry: l.expiry.trim() || undefined, discPct: c.discPct, less: c.less, retail: c.retail || undefined, whole: c.whole, best: c.best })
+          const medicineDocs = await db.docs.where('slug').equals('medicine').toArray()
+          const medicineDoc = medicineDocFor(p, medicineDocs)
+          const values: Record<string, string> = {
+            ...(medicineDoc?.values ?? { docNo: p.sku, name: p.name.toUpperCase(), type: 'S' }),
+            cost: c2(c.unitCost),
+            retail: c2(c.retail || p.price),
+            ...(c.whole !== undefined ? { whole: c2(c.whole) } : {}),
+          }
+          if (medicineDoc) await db.docs.update(medicineDoc.id, { values, updatedAt: Date.now() })
+          else await db.docs.add({ slug: 'medicine', docNo: p.sku, values, createdAt: Date.now(), updatedAt: Date.now(), createdBy: user.id } as unknown as DocRecord)
         }
         const values: Record<string, string> = {
           ...(orig?.values ?? {}),
@@ -485,7 +522,7 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
           <table style={{ borderCollapse: 'separate', borderSpacing: '3px 4px' }}>
             <thead>
               <tr>
-                {[['S NO', 30], ['Medicine Name', W.name + 26], ['Qty', W.qty], ['Rate', W.rate], ['Disc%', W.pct], ['Disc Amt', W.amt], ['Less discount', W.amt], ['VAT %', W.vat], ['VAT Amt', W.amt], ['Total Amnt', W.total], ['Expiary Date', W.exp], ['Batch No', W.batch], ['Selling Price', W.retail], ['Best Price', W.retail], ['', 20]].map(([h, w]) => (
+                {[['S NO', 30], ['Medicine Name', W.name + 26], ['Qty', W.qty], ['Rate', W.rate], ['Disc%', W.pct], ['Disc Amt', W.amt], ['Less discount', W.amt], ['VAT %', W.vat], ['VAT Amt', W.amt], ['Total Amnt', W.total], ['Expiary Date', W.exp], ['Batch No', W.batch], ['Selling Price', W.retail], ['Whole Price', W.retail], ['Best Price', W.retail], ['', 20]].map(([h, w]) => (
                   <th key={String(h) || 'x'} style={{ ...head, width: w as number }}>
                     {h}
                   </th>
@@ -522,8 +559,9 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
                     <td><Cell value={c2(c.total)} width={W.total} right readOnly label="Total Amnt" /></td>
                     <td><Cell value={l.expiry} onChange={(x) => setLine(l.key, { expiry: x })} width={W.exp} placeholder="dd-mm-yyyy" label="Expiary Date" /></td>
                     <td><Cell value={l.batch} onChange={(x) => setLine(l.key, { batch: x.toUpperCase() })} width={W.batch} placeholder="Batch no." label="Batch No" /></td>
-                    <td><Cell value={l.retail} onChange={(x) => setLine(l.key, { retail: x })} width={W.retail} right label="Selling Price" placeholder={p ? '' : 'required'} /></td>
-                    <td><Cell value={l.best} onChange={(x) => setLine(l.key, { best: x })} width={W.retail} right label="Best Price" placeholder="lowest" /></td>
+                    <td><Cell value={l.retail} onChange={(x) => setLine(l.key, { retail: x, retailTouched: true })} width={W.retail} right label="Selling Price" placeholder={p ? '' : 'required'} /></td>
+                    <td><Cell value={l.whole} onChange={(x) => setLine(l.key, { whole: x, wholeTouched: true })} width={W.retail} right label="Whole Price" placeholder="optional" /></td>
+                    <td><Cell value={l.best} onChange={(x) => setLine(l.key, { best: x, bestTouched: true })} width={W.retail} right label="Best Price" placeholder="lowest" /></td>
                     <td>
                       <DeleteX
                         title="Remove this row"
@@ -538,7 +576,7 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
               })}
               {!visibleLines.length && (
                 <tr>
-                  <td colSpan={15} style={{ color: '#888', padding: 8 }}>
+                  <td colSpan={16} style={{ color: '#888', padding: 8 }}>
                     No medicines match this search.
                   </td>
                 </tr>
@@ -599,9 +637,9 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
             setPick(null)
           }}
           onNew={(typed) => {
-            setLine(pick.key, { productId: undefined, name: typed.toUpperCase(), code: '', retail: '', best: '' })
+            typedName(pick.key, typed.toUpperCase())
             setPick(null)
-            toast('New medicine: check its name, then type the Qty, Rate, Selling Price and Best Price — it is added to the Medicine list when you save')
+            toast('New medicine: HQ defaults are prefilled when available. Check its name and editable prices, then add the Qty and Rate.')
           }}
         />
       )}

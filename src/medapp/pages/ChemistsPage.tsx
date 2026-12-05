@@ -2,9 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { db } from '../../db/db'
 import { logActivity } from '../../db/logs'
+import { saveStaff } from '../../db/staff'
 import { HQ_NUMBER, chemCode, cleanChemistName } from '../../db/seedData'
 import { api, syncNow, useSyncState } from '../../db/sync'
-import type { Branch, Product, Supplier } from '../../db/types'
+import type { Branch, Product, Supplier, User } from '../../db/types'
 import { useSession } from '../../session'
 import { useToast } from '../../components/ui'
 import { amt, dmy } from '../data'
@@ -213,7 +214,7 @@ export default function ChemistsPage() {
       </Box>
 
       <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
-        <ChemistForm branches={branches} selected={branches.find((b) => b.id === sel)} userName={user?.name} userId={user?.id} />
+        <ChemistForm branches={branches} selected={branches.find((b) => b.id === sel)} userName={user?.name} userId={user?.id} actor={user} />
         <Box title="Sales — last 7 days (KES)" width={520}>
           {rows.length > 0 && rows.some((r) => r.trend.some((v) => v)) ? (
             <>
@@ -252,7 +253,7 @@ export default function ChemistsPage() {
 }
 
 /* ── Create / edit a chemist ─────────────────────────────────────────────── */
-function ChemistForm({ branches, selected, userName, userId }: { branches: Branch[]; selected?: Branch; userName?: string; userId?: number }) {
+function ChemistForm({ branches, selected, userName, userId, actor }: { branches: Branch[]; selected?: Branch; userName?: string; userId?: number; actor?: User | null }) {
   const toast = useToast()
   const nextNo = Math.max(0, ...branches.filter((b) => b.number !== HQ_NUMBER).map((b) => b.number)) + 1
   const [editId, setEditId] = useState<number>()
@@ -301,9 +302,18 @@ function ChemistForm({ branches, selected, userName, userId }: { branches: Branc
         await logActivity('settings', `Chemist ${chemCode(n)} updated`, { detail: `${cleanName}${active ? '' : ' · closed'}`, userId, userName })
         toast(`${chemCode(n)} saved`)
       } else {
-        await db.branches.add({ number: n, name: cleanName, location: location.trim(), phone: phone.trim(), active, createdAt: Date.now() })
+        const branchId = await db.branches.add({ number: n, name: cleanName, location: location.trim(), phone: phone.trim(), active, createdAt: Date.now() })
+        const defaultPassword = String(n).padStart(4, '0')
+        try {
+          await saveStaff({ name: chemCode(n), username: 'subgeo', password: defaultPassword, role: 'cashier', branchId, active }, actor)
+        } catch (error) {
+          const linkedUsers = await db.users.where('branchId').equals(branchId).toArray()
+          await db.users.bulkDelete(linkedUsers.flatMap((u) => (u.id === undefined ? [] : [u.id])))
+          await db.branches.delete(branchId)
+          throw error
+        }
         await logActivity('settings', `Chemist ${chemCode(n)} created`, { detail: cleanName, userId, userName })
-        toast(`${chemCode(n)} created. Next: add its cashier in User Management, then key in its medicines.`)
+        toast(`${chemCode(n)} created. Cashier login: subgeo / ${defaultPassword}. Change it in Staff & branch access when needed.`)
       }
       reset()
       void syncNow()
@@ -339,7 +349,7 @@ function ChemistForm({ branches, selected, userName, userId }: { branches: Branc
         </div>
       </div>
       <div className="ma-label ma-note" style={{ marginTop: 8 }}>
-        Each chemist keeps its own medicines, stock, sales, customers and shifts. Cashiers are tied to one chemist and see only its stock.
+        Each chemist keeps its own medicines, stock, sales, customers and shifts. {editId === undefined ? `A new branch automatically gets a cashier login: subgeo / ${String(Number(no) || 0).padStart(4, '0')}.` : ''} Cashiers are tied to one chemist and see only its stock.
       </div>
     </Box>
   )
