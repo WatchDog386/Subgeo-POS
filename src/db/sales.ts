@@ -100,7 +100,9 @@ export async function completeSale(input: CheckoutInput): Promise<Sale> {
     for (const line of input.lines) {
       if (!line.productId) continue
       const product = await db.products.get(line.productId)
-      if (!product || !product.trackStock) continue
+      if (!product) continue
+      if (product.archivedAt !== undefined) throw new SaleError(`${product.name} is in the recycle bin and cannot be sold`)
+      if (!product.trackStock) continue
       await db.products.update(product.id!, { stock: product.stock - line.qty, updatedAt: now })
       await db.movements.add({
         productId: product.id!,

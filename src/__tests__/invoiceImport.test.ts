@@ -167,6 +167,13 @@ describe('receiving the invoice into stock', () => {
     expect(m.imp.matchProduct(all, 'X9', 'Calpol Suspension (100ml)')).toBeUndefined()
   })
 
+  it('does not match archived medicines', async () => {
+    await m.db.db.products.update(calpol, { archivedAt: Date.now(), active: false })
+    const all = await m.db.db.products.toArray()
+
+    expect(m.imp.matchProduct(all, 'I00646', 'CALPOL SUSPENSION (60ML)')).toBeUndefined()
+  })
+
   it('tops up stock, updates cost, creates new medicines and files one MRN with the PDF', async () => {
     const r = await m.imp.receiveInvoice({
       lines: [

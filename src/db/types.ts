@@ -107,6 +107,10 @@ export interface Product {
   /** Labour and services don't carry stock. */
   trackStock: boolean
   active: boolean
+  /** Soft delete date; archived medicines remain recoverable from the recycle bin. */
+  archivedAt?: number
+  /** Whether the medicine was active before it was sent to the recycle bin. */
+  archivedActive?: boolean
   createdAt: number
   updatedAt: number
 }

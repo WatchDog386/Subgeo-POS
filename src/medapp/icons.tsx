@@ -345,10 +345,10 @@ export function CheckGreenIcon() {
 }
 
 /* Bottom grid toolbar glyphs (mail, add, list, note, chat, edit, globe,
-   excel, copy, print, scanner, fax, download, docs, link, stack). */
+   excel, copy, print, scanner, fax, download, docs, link, stack, delete, recycle, restore). */
 export type ToolKey =
   | 'mail' | 'add' | 'list' | 'note' | 'chat' | 'edit' | 'globe' | 'excel' | 'copy'
-  | 'print' | 'scanner' | 'fax' | 'download' | 'docs' | 'link' | 'stack' | 'copyAll' | 'printAll' | 'columns'
+  | 'print' | 'scanner' | 'fax' | 'download' | 'docs' | 'link' | 'stack' | 'copyAll' | 'printAll' | 'columns' | 'delete' | 'recycle' | 'restore'
 
 export function ToolGlyph({ k }: { k: ToolKey }) {
   switch (k) {
@@ -497,6 +497,26 @@ export function ToolGlyph({ k }: { k: ToolKey }) {
           <rect x="2" y="2" width="14" height="14" fill="#fff" stroke="#555" />
           <rect x="2" y="2" width="14" height="3" fill="#e07a12" />
           <path d="M7 5v11M12 5v11" stroke="#1d5ea8" />
+        </svg>
+      )
+    case 'delete':
+      return (
+        <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden>
+          <path d="M5 6h8l-.6 9H5.6z" fill="#e57373" stroke="#9b2424" />
+          <path d="M4 4.5h10M7 4.5V3h4v1.5M7.5 7.5v5M10.5 7.5v5" stroke="#9b2424" strokeWidth="1.2" fill="none" />
+        </svg>
+      )
+    case 'recycle':
+      return (
+        <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden>
+          <path d="M7.1 3.2 8.4 1l1.3 2.2-1.3.8zM9.8 3.2h2.4l1.7 2.9-1.8 1-1.1-1.9H9.8zM14.5 8l2.5.1-1.2 2.2-1.3-.8zM14.4 10.1l-1.2 2.1h-3.4v-2h2.3l.6-1.1zM8.6 12.2l-1.2 2.2-1.2-2.2 1.2-.8zM6.2 13.5H3.7L2 10.6l1.8-1 1.1 1.9h1.3zM3.5 8 1 7.9 2.2 5.7l1.3.8zM3.6 5.9l1.2-2.1h3.4v2H5.9l-.6 1.1z" fill="#68a94a" stroke="#39752c" strokeWidth=".55" />
+        </svg>
+      )
+    case 'restore':
+      return (
+        <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden>
+          <path d="M7 3 3 3l.1 4M3.2 6.8A6.2 6.2 0 1 1 3 9" fill="none" stroke="#328b43" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M3 3v4h4" fill="none" stroke="#328b43" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       )
   }

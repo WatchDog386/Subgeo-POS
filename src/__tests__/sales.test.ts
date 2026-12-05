@@ -60,6 +60,14 @@ describe('sales', () => {
     expect((await db.products.get(consult.id!))!.stock).toBe(0)
   })
 
+  it('refuses to sell a medicine in the recycle bin', async () => {
+    const para = (await db.products.where('sku').equals('MED-PARA-500').first())!
+    await db.products.update(para.id!, { active: false, archivedAt: Date.now() })
+
+    await expect(completeSale({ lines: [lineFor(para)], discount: 0, payments: [{ method: 'cash', amount: para.price }], userId: 1 })).rejects.toThrow(/recycle bin/)
+    expect((await db.products.get(para.id!))!.stock).toBe(para.stock)
+  })
+
   it('rejects underpayment and enforces credit limits', async () => {
     const ibu = (await db.products.where('sku').equals('MED-IBUPROFEN-400').first())!
     await expect(completeSale({ lines: [lineFor(ibu)], discount: 0, payments: [{ method: 'cash', amount: 100 }], userId: 1 })).rejects.toThrow(SaleError)

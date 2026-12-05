@@ -160,7 +160,7 @@ function SupplierModal({ supplier, onClose }: { supplier: Partial<Supplier>; onC
 function PurchaseOrderModal({ po, suppliers, onClose }: { po?: PurchaseOrder; suppliers: Supplier[]; onClose: () => void }) {
   const { user } = useSession()
   const toast = useToast()
-  const products = useLiveQuery(() => db.products.filter((p) => p.trackStock).sortBy('name'), [], [] as Product[])
+  const products = useLiveQuery(() => db.products.filter((p) => p.trackStock && p.archivedAt === undefined).sortBy('name'), [], [] as Product[])
   const byId = Object.fromEntries(products.map((p) => [p.id, p]))
   const [supplierId, setSupplierId] = useState(po?.supplierId)
   const [lines, setLines] = useState<PurchaseOrderLine[]>(po?.lines ?? [])

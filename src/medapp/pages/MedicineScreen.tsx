@@ -86,7 +86,7 @@ export function MedicineEntry({ productId, onClose }: { productId?: number; onCl
   const toast = useToast()
   const { user } = useSession()
   const d = useMedDefaults()
-  const products = useLiveQuery(async () => (await db.products.filter((p) => !/^SRV-/i.test(p.sku)).toArray()).sort((a, b) => a.sku.localeCompare(b.sku, undefined, { numeric: true })), [], [] as Product[])
+  const products = useLiveQuery(async () => (await db.products.filter((p) => !/^SRV-/i.test(p.sku) && p.archivedAt === undefined).toArray()).sort((a, b) => a.sku.localeCompare(b.sku, undefined, { numeric: true })), [], [] as Product[])
   const docs = useLiveQuery(() => db.docs.where('slug').equals(SLUG).toArray(), [], [] as DocRecord[])
   const suppliers = useLiveQuery(() => db.suppliers.toArray(), [], [] as Supplier[])
   const cats = useLiveQuery(() => db.categories.toArray(), [], [])

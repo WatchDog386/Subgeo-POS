@@ -590,9 +590,12 @@ const TOOL_TITLES: Record<ToolKey, string> = {
   stack: 'Data Management',
   printAll: 'Print',
   columns: 'Columns',
+  delete: 'Move selected medicine(s) to the recycle bin',
+  recycle: 'Open the recycle bin',
+  restore: 'Restore selected medicine(s)',
 }
 
-type RawRow = { id: string; ts: number; cells: Record<string, string>; detail?: Sale | ServiceJob; docLines?: DocLine[]; productId?: number; docId?: number }
+type RawRow = { id: string; ts: number; cells: Record<string, string>; detail?: Sale | ServiceJob; docLines?: DocLine[]; productId?: number; docId?: number; recycled?: boolean }
 
 const PAGE = 50
 /** Approval workflow stamps (Modules list → approval dropdown + stamp). */
@@ -773,6 +776,7 @@ function useRows(slug: string, def: ModuleDef): RawRow[] {
             ts: p.updatedAt || p.createdAt,
             productId: p.id,
             docId: doc?.id,
+            recycled: p.archivedAt !== undefined,
             cells: {
               docNo: p.sku,
               name: p.name.toUpperCase(),
@@ -821,7 +825,7 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
   const nav = useNavigate()
   const toast = useToast()
   const all = useRows(slug, def)
-  const medicineProducts = useLiveQuery(() => (def.entry === 'medicine' ? db.products.filter((p) => !/^SRV-/i.test(p.sku)).toArray() : []), [def.entry], [] as Product[])
+  const medicineProducts = useLiveQuery(() => (def.entry === 'medicine' ? db.products.filter((p) => !/^SRV-/i.test(p.sku) && p.archivedAt === undefined).toArray() : []), [def.entry], [] as Product[])
   const upload = useInvoiceUpload()
   const [quick, setQuick] = useState('')
   const [col, setCol] = useState('SELECT')
@@ -834,6 +838,7 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
   const [page, setPage] = useState(0)
   // Eye with nothing selected: every record on one page, no filters.
   const [showAll, setShowAll] = useState(false)
+  const [recycleBin, setRecycleBin] = useState(false)
   const [findMed, setFindMed] = useState(false)
   const [checked, setChecked] = useState<Set<string | number>>(new Set())
   const [selected, setSelected] = useState<string | number | undefined>()
@@ -846,7 +851,8 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
   const [screen, setScreen] = useState<{ kind: 'wholesale' | 'grn' | 'adjust' | 'medicine'; editId?: number } | { kind: 'otc'; mode: 'bill' | 'return' | 'service'; sale?: Sale } | { kind: 'party'; row?: RawRow } | null>(null)
 
   const colKey = def.cols.find((c) => c.label === col)?.key
-  const filtered = all
+  const visibleRows = all.filter((r) => def.entry !== 'medicine' || (!!r.recycled === recycleBin))
+  const filtered = visibleRows
     .filter((r) => !quick.trim() || Object.values(r.cells).some((v) => v.toLowerCase().includes(quick.trim().toLowerCase())))
     .filter((r) => {
       if (!applied) return true
@@ -872,7 +878,7 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
   const pages = Math.max(1, Math.ceil(filtered.length / size))
   const pg = Math.min(page, pages - 1)
   const pageRows = filtered.slice(pg * size, pg * size + size)
-  const target = () => all.find((r) => r.id === selected) ?? all.find((r) => checked.has(r.id))
+  const target = () => visibleRows.find((r) => r.id === selected) ?? visibleRows.find((r) => checked.has(r.id))
 
   const exportCsv = () =>
     downloadCsv(
@@ -881,7 +887,7 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
       filtered.map((r) => def.cols.filter((c) => c.label).map((c) => r.cells[c.key] ?? '')),
     )
   const chosenRows = () => {
-    const rows = all.filter((r) => checked.has(r.id))
+    const rows = visibleRows.filter((r) => checked.has(r.id))
     return rows.length ? rows : target() ? [target()!] : []
   }
   const newDoc = () => {
@@ -898,6 +904,7 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
     // Medicine: with nothing selected, search for the one to edit.
     if (!t && def.entry === 'medicine') return setFindMed(true)
     if (!t) return toast('Select a record first', 'error')
+    if (def.entry === 'medicine' && t.recycled) return toast('Restore this medicine from the recycle bin before editing it')
     if (def.entry === 'medicine') return setScreen({ kind: 'medicine', editId: t.productId })
     if (def.source === 'otc') setScreen({ kind: 'otc', mode: 'return', sale: t.detail as Sale })
     else if (def.source === 'otc-return') setView(t)
@@ -910,6 +917,7 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
   const viewDoc = () => {
     const t = target()
     // Medicine: its details page shows every field (no separate view box).
+    if (t && def.entry === 'medicine' && t.recycled) return toast('Restore this medicine from the recycle bin before opening it')
     if (t && def.entry === 'medicine') return setScreen({ kind: 'medicine', editId: t.productId })
     if (t) return setView(t)
     // Nothing selected: show everything (all records, no filters, one page).
@@ -920,7 +928,7 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
     setOp('WHERE')
     setPage(0)
     setShowAll(true)
-    toast(`Showing all ${all.length} record(s) — double-click one to open it`)
+    toast(`Showing all ${visibleRows.length} record(s) — double-click one to open it`)
   }
   /** Stamp the approval status on the chosen documents (synced to every till). */
   const approve = async () => {
@@ -995,6 +1003,73 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
         return nav('/utilities/data-management')
       case 'columns':
         return
+      case 'recycle':
+        setRecycleBin((open) => !open)
+        setChecked(new Set())
+        setSelected(undefined)
+        setQuick('')
+        setApplied(null)
+        setPage(0)
+        return
+      case 'delete': {
+        if (def.entry !== 'medicine' || recycleBin) return
+        const rows = chosenRows().filter((r) => r.productId !== undefined)
+        if (!rows.length) return toast('Tick or select the medicine(s) to move to the recycle bin first', 'error')
+        void (async () => {
+          try {
+            const products = (await db.products.bulkGet(rows.map((r) => r.productId!))).filter((p): p is Product => p !== undefined)
+            if (!products.length) return toast('The selected medicine is no longer available; refresh the list', 'error')
+            const label = products.length === 1 ? 'medicine' : 'medicines'
+            if (!confirm(`Move ${products.length} ${label} to the recycle bin? They will be hidden from sales and stock selection. You can restore them later from the recycle bin.`)) return
+            const now = Date.now()
+            let archived = 0
+            await db.transaction('rw', db.products, async () => {
+              for (const p of products) {
+                if (p.id === undefined || p.archivedAt !== undefined) continue
+                await db.products.update(p.id, { active: false, archivedAt: now, archivedActive: p.active, updatedAt: now })
+                archived += 1
+              }
+            })
+            setChecked(new Set())
+            setSelected(undefined)
+            toast(`${archived} medicine(s) moved to the recycle bin`)
+          } catch (error) {
+            toast(error instanceof Error ? `Could not move medicine to the recycle bin: ${error.message}` : 'Could not move medicine to the recycle bin', 'error')
+          }
+        })()
+        return
+      }
+      case 'restore': {
+        if (def.entry !== 'medicine' || !recycleBin) return
+        const rows = chosenRows().filter((r) => r.productId !== undefined && r.recycled)
+        if (!rows.length) return toast('Tick or select the medicine(s) to restore first', 'error')
+        void (async () => {
+          try {
+            const products = (await db.products.bulkGet(rows.map((r) => r.productId!))).filter((p): p is Product => p !== undefined && p.archivedAt !== undefined)
+            if (!products.length) return toast('The selected medicine is no longer in the recycle bin; refresh the list', 'error')
+            const label = products.length === 1 ? 'medicine' : 'medicines'
+            if (!confirm(`Restore ${products.length} ${label} from the recycle bin?`)) return
+            const now = Date.now()
+            await db.transaction('rw', db.products, async () => {
+              for (const p of products) {
+                if (p.id === undefined) continue
+                await db.products.update(p.id, {
+                  active: p.archivedActive ?? true,
+                  archivedAt: undefined,
+                  archivedActive: undefined,
+                  updatedAt: now,
+                })
+              }
+            })
+            setChecked(new Set())
+            setSelected(undefined)
+            toast(`${products.length} medicine(s) restored`)
+          } catch (error) {
+            toast(error instanceof Error ? `Could not restore medicine: ${error.message}` : 'Could not restore medicine', 'error')
+          }
+        })()
+        return
+      }
     }
   }
 
@@ -1010,7 +1085,7 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
     <div className="ma-panel-inner" style={{ paddingTop: 10 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginLeft: 10, height: 30 }}>
         <span className="ma-title" style={{ marginRight: 10 }}>
-          {def.title}
+          {def.title}{recycleBin ? ' — Recycle Bin' : ''}
         </span>
         <IBtn lg title="New" onClick={newDoc}>
           <PlusIcon />
@@ -1114,7 +1189,8 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
             const r = all.find((x) => x.id === id)
             if (!r) return
             // Double-click: the stock screens open straight on the edit page.
-            if (def.entry === 'medicine') setScreen({ kind: 'medicine', editId: r.productId })
+            if (def.entry === 'medicine' && r.recycled) toast('Restore this medicine from the recycle bin before editing it')
+            else if (def.entry === 'medicine') setScreen({ kind: 'medicine', editId: r.productId })
             else if (def.entry === 'grn' || def.entry === 'adjust') setScreen({ kind: def.entry, editId: Number(String(r.id).slice(1)) })
             else setView(r)
           }}
@@ -1127,6 +1203,16 @@ function ModuleList({ slug, def }: { slug: string; def: ModuleDef }) {
         {def.tools.map((k) => (
           <ToolBtn key={k} k={k} title={TOOL_TITLES[k]} onClick={() => tool(k)} />
         ))}
+        {def.entry === 'medicine' && (
+          <>
+            {recycleBin ? (
+              <ToolBtn k="restore" title={TOOL_TITLES.restore} onClick={() => tool('restore')} />
+            ) : (
+              <ToolBtn k="delete" title={TOOL_TITLES.delete} onClick={() => tool('delete')} />
+            )}
+            <ToolBtn k="recycle" title={recycleBin ? 'Show active medicines' : TOOL_TITLES.recycle} onClick={() => tool('recycle')} />
+          </>
+        )}
         <Select
           value={action}
           width={100}

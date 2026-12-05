@@ -136,7 +136,7 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
   const toast = useToast()
   const { user } = useSession()
   const d = useMedDefaults()
-  const products = useLiveQuery(() => db.products.filter((p) => !/^SRV-/i.test(p.sku)).toArray(), [], [] as Product[])
+  const products = useLiveQuery(() => db.products.filter((p) => !/^SRV-/i.test(p.sku) && p.archivedAt === undefined).toArray(), [], [] as Product[])
   const suppliers = useLiveQuery(() => db.suppliers.toArray(), [], [] as Supplier[])
   const register = useLiveQuery(() => db.docs.where('slug').equals(GRN).toArray(), [], [] as DocRecord[])
   const upload = useInvoiceUpload(onClose)
@@ -654,7 +654,7 @@ export function StockAdjustEntry({ slug, editId, onClose }: { slug: typeof ADJUS
   const title = minus ? 'Stock Adjust -' : 'Stock Adjust +(DBH)'
   const prefix = minus ? 'SAM' : 'SAP'
   const types = ADJUST_TYPES[slug]
-  const products = useLiveQuery(() => db.products.filter((p) => p.trackStock).toArray(), [], [] as Product[])
+  const products = useLiveQuery(() => db.products.filter((p) => p.trackStock && p.archivedAt === undefined).toArray(), [], [] as Product[])
   const register = useLiveQuery(async () => (await db.docs.where('slug').equals(slug).toArray()).sort((a, b) => a.createdAt - b.createdAt), [slug], [] as DocRecord[])
   const [current, setCurrent] = useState<number | undefined>(editId)
   const [tab, setTab] = useState<'header' | 'detail'>('header')

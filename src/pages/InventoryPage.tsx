@@ -47,23 +47,24 @@ export default function InventoryPage() {
   }, [searchParams])
 
   const products = useLiveQuery(() => db.products.orderBy('name').toArray(), [], [] as Product[])
+  const visibleProducts = useMemo(() => products.filter((p) => p.archivedAt === undefined), [products])
   const categories = useLiveQuery(() => db.categories.toArray(), [], [])
   const catName = Object.fromEntries(categories.map((c) => [c.id, c.name]))
 
   const rows = useMemo(() => {
     const t = q.trim().toLowerCase()
-    return products
+    return visibleProducts
       .filter((p) => cat === 'all' || p.categoryId === cat)
       .filter((p) => !lowOnly || (p.trackStock && p.stock <= p.reorderLevel))
       .filter((p) => !t || [p.name, p.sku, p.barcode, p.partNumber, p.brand].some((v) => v?.toLowerCase().includes(t)))
-  }, [products, q, cat, lowOnly])
+  }, [visibleProducts, q, cat, lowOnly])
 
-  const stockValue = products.filter((p) => p.trackStock && p.stock > 0).reduce((s, p) => s + p.stock * p.cost, 0)
-  const lowCount = products.filter((p) => p.active && p.trackStock && p.stock <= p.reorderLevel).length
-  const inactiveCount = products.filter((p) => !p.active).length
+  const stockValue = visibleProducts.filter((p) => p.trackStock && p.stock > 0).reduce((s, p) => s + p.stock * p.cost, 0)
+  const lowCount = visibleProducts.filter((p) => p.active && p.trackStock && p.stock <= p.reorderLevel).length
+  const inactiveCount = visibleProducts.filter((p) => !p.active).length
 
   const exportCsv = () => {
-    const data = products.map((p) => [
+    const data = visibleProducts.map((p) => [
       p.sku, p.name, p.barcode, p.partNumber, catName[p.categoryId ?? -1], p.brand,
       p.cost / 100, p.price / 100, p.stock, p.reorderLevel, p.location, p.taxable ? 1 : 0, p.serialized ? 1 : 0, p.trackStock ? 1 : 0,
     ])
@@ -243,7 +244,7 @@ export default function InventoryPage() {
         toolbarClassName="hidden sm:flex"
         actions={
           <span className="rounded-md bg-white/10 px-2.5 py-1 text-xs font-semibold text-slate-200 ring-1 ring-white/10">
-            {rows.length} / {products.length}
+            {rows.length} / {visibleProducts.length}
           </span>
         }
         toolbar={

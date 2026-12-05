@@ -40,7 +40,7 @@ export default function PriceTable() {
   const toast = useToast()
   const nav = useNavigate()
   const { user, branch } = useSession()
-  const products = useLiveQuery(async () => (await db.products.filter((p) => !/^SRV-/i.test(p.sku)).toArray()).sort((a, b) => a.name.localeCompare(b.name)), [], undefined)
+  const products = useLiveQuery(async () => (await db.products.filter((p) => !/^SRV-/i.test(p.sku) && p.archivedAt === undefined).toArray()).sort((a, b) => a.name.localeCompare(b.name)), [], undefined)
   const docs = useLiveQuery(() => db.docs.where('slug').equals('medicine').toArray(), [], [] as DocRecord[])
   const [edits, setEdits] = useState<Map<number, Edit>>(new Map())
   const [q, setQ] = useState('')

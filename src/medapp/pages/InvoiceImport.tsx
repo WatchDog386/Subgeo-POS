@@ -177,6 +177,7 @@ export async function receiveStockReport(input: {
       if (l.qty <= 0) throw new Error(`${l.name}: quantity must be above 0`)
       let p = l.productId !== undefined ? await db.products.get(l.productId) : undefined
       if (p) {
+        if (p.archivedAt !== undefined) throw new Error(`${p.name} is in the recycle bin; restore it before receiving stock`)
         await db.products.update(p.id!, {
           stock: p.stock + l.qty,
           cost: l.costCents,
@@ -259,13 +260,14 @@ export async function receiveStockReport(input: {
 
 /** Medicine already in stock for an invoice line: same item code, else same name. */
 export function matchProduct(products: Product[], code: string | undefined, name: string): Product | undefined {
+  const available = products.filter((p) => p.archivedAt === undefined)
   const c = (code ?? '').trim().toUpperCase()
   if (c) {
-    const byCode = products.find((p) => p.sku.trim().toUpperCase() === c || (p.barcode ?? '').trim().toUpperCase() === c)
+    const byCode = available.find((p) => p.sku.trim().toUpperCase() === c || (p.barcode ?? '').trim().toUpperCase() === c)
     if (byCode) return byCode
   }
   const n = norm(name)
-  return products.find((p) => norm(p.name) === n)
+  return available.find((p) => norm(p.name) === n)
 }
 
 /**
@@ -368,6 +370,7 @@ export async function receiveInvoice(input: {
       if (l.qty <= 0) throw new Error(`${l.name}: quantity must be above 0`)
       let p = l.productId !== undefined ? await db.products.get(l.productId) : undefined
       if (p) {
+        if (p.archivedAt !== undefined) throw new Error(`${p.name} is in the recycle bin; restore it before receiving stock`)
         // Old stock in packs → units, and its prices per unit, before adding this delivery.
         const f = l.convertFactor && l.convertFactor > 1 ? l.convertFactor : 1
         if (f > 1) {
