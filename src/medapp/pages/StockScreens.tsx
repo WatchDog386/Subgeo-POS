@@ -524,7 +524,15 @@ export function GrnEntry({ editId, onClose }: { editId?: number; onClose: () => 
                     <td><Cell value={l.batch} onChange={(x) => setLine(l.key, { batch: x.toUpperCase() })} width={W.batch} placeholder="Batch no." label="Batch No" /></td>
                     <td><Cell value={l.retail} onChange={(x) => setLine(l.key, { retail: x })} width={W.retail} right label="Selling Price" placeholder={p ? '' : 'required'} /></td>
                     <td><Cell value={l.best} onChange={(x) => setLine(l.key, { best: x })} width={W.retail} right label="Best Price" placeholder="lowest" /></td>
-                    <td>{lines.length > 1 && <DeleteX title="Remove this row" onClick={() => setLines((ls) => ls.filter((x) => x.key !== l.key))} />}</td>
+                    <td>
+                      <DeleteX
+                        title="Remove this row"
+                        onClick={() => {
+                          if (lines.length === 1) setLineSearch('')
+                          setLines((ls) => (ls.length > 1 ? ls.filter((x) => x.key !== l.key) : [blank()]))
+                        }}
+                      />
+                    </td>
                   </tr>
                 )
               })}
