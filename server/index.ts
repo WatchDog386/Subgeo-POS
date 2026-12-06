@@ -6,6 +6,7 @@
 // Configure with a .env file next to package.json (see .env.example).
 
 import express from 'express'
+import compression from 'compression'
 import net from 'node:net'
 import path from 'node:path'
 import { existsSync } from 'node:fs'
@@ -21,6 +22,8 @@ try {
 
 const PORT = Number(process.env.PORT ?? 8787)
 const app = express()
+// Gzip/deflate the app shell and assets on the wire (~2 MB JS -> ~580 kB).
+app.use(compression())
 // Sync uploads can carry product photos (data URLs); nginx allows 25 MB.
 app.use(express.json({ limit: '25mb' }))
 // API answers are live data (stock, sync changes): never let a browser or proxy cache them.

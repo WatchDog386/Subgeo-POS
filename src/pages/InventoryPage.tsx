@@ -10,7 +10,6 @@ import { adjustStock } from '../db/sales'
 import type { Product } from '../db/types'
 import { money, toCents } from '../lib/money'
 import { download, parseCsv, toCsv } from '../lib/csv'
-import { parsePdf } from '../lib/pdf'
 import { printBarcodeLabel } from '../lib/printReceipt'
 import { useSession } from '../session'
 import { Badge, Empty, ListPanel, Modal, PageHeader, errorText, useToast } from '../components/ui'
@@ -138,6 +137,7 @@ export default function InventoryPage() {
 
   const importPdf = async (file: File) => {
     try {
+      const { parsePdf } = await import('../lib/pdf')
       const medicines = await parsePdf(file)
       if (!medicines.length) throw new Error('No medicine rows detected in the PDF')
       let added = 0

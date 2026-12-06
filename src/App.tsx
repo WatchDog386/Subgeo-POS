@@ -20,7 +20,7 @@ export default function App() {
     }
     if (bootedFor === user.id) return
     const id = user.id
-    const t = setTimeout(() => setBootedFor(id), 5000)
+    const t = setTimeout(() => setBootedFor(id), 300)
     return () => clearTimeout(t)
   }, [user?.id, bootedFor])
 
