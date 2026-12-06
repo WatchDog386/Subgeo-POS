@@ -1216,7 +1216,6 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
       if (u.error) return toast(`${l.name}: ${u.error}`, 'error')
       if (orderDocument && (!AMOUNT.test(l.cost.trim()) || toCents(l.cost) <= 0)) return toast(`${l.name}: enter its Pack Cost from the supplier invoice before receiving`, 'error')
       if (l.price.trim() && (!AMOUNT.test(l.price.trim()) || toCents(l.price) <= 0)) return toast(`${l.name}: Selling Price must be an amount above 0`, 'error')
-      if (l.whole.trim() && (!AMOUNT.test(l.whole.trim()) || toCents(l.whole) <= 0)) return toast(`${l.name}: Whole Price must be an amount above 0`, 'error')
       if (l.productId === undefined && priceOf(l) <= 0) return toast(`${l.name} is new: type its selling price (per ${l.sellBy === 1 ? 'piece' : `${l.sellBy} pcs`}), or a Markup % for all new medicines`, 'error')
       // Best Price: an amount (not %), above 0, and not above the selling price.
       const sell = Math.round(priceOf(l) * 100)
@@ -1252,7 +1251,7 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
             qty: u.units,
             costCents: u.unitCost,
             priceCents: isNew ? toCents(String(priceOf(l))) : l.price.trim() && l.priceTouched ? toCents(l.price) : undefined,
-            wholeCents: l.whole.trim() && (isNew || l.wholeTouched) ? toCents(l.whole) : undefined,
+            wholeCents: l.whole.trim() && AMOUNT.test(l.whole.trim()) && toCents(l.whole) > 0 && (isNew || l.wholeTouched) ? toCents(l.whole) : undefined,
             bestCents: l.best.trim() && (isNew || l.bestTouched) ? toCents(l.best) : undefined,
             priceTouched: l.priceTouched,
             wholeTouched: l.wholeTouched,
@@ -1374,7 +1373,6 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
               <th style={th}>Amount</th>
               <th style={th} title="Cost of one selling unit = Pack Cost ÷ units in a pack">Cost of 1</th>
               <th style={th} title="Prefilled from this medicine's saved selling price; edit it here if it should change">Selling Price</th>
-              <th style={th} title="Prefilled from this chemist's saved whole-sale price, or HQ default for a new medicine">Whole Price</th>
               <th style={th} title="Lowest price one unit may be sold for (KES)">Best Price</th>
               <th style={th}>VAT</th>
             </tr>
@@ -1477,17 +1475,6 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
                       onChange={(e) => set(l.key, { price: e.target.value, priceTouched: true })}
                       aria-label={`Selling price ${l.name}`}
                       title={p ? `Saved selling price ${(p.price / 100).toFixed(2)}${f > 1 ? ` per pack = ${(Math.round(p.price / f) / 100).toFixed(2)} per unit` : ' per unit'} — edit this value if it should change` : 'Selling price of one unit (blank = cost of 1 + markup)'}
-                    />
-                  </td>
-                  <td style={td}>
-                    <input
-                      className="ma-input"
-                      style={small(62)}
-                      value={l.whole}
-                      placeholder="optional"
-                      onChange={(e) => set(l.key, { whole: e.target.value, wholeTouched: true })}
-                      aria-label={`Whole-sale price ${l.name}`}
-                      title="This whole-sale price is saved for this chemist"
                     />
                   </td>
                   <td style={td}>
