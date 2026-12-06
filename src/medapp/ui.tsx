@@ -426,6 +426,8 @@ export function PickList({
   onClose,
   onAdd,
   addLabel,
+  detail,
+  width = 300,
 }: {
   title: string
   options: string[]
@@ -435,6 +437,10 @@ export function PickList({
   onAdd?: (v: string) => void | Promise<void>
   /** e.g. "group" → "Add new group". */
   addLabel?: string
+  /** Optional right-aligned note per option (e.g. "12 in stock"). */
+  detail?: Record<string, string>
+  /** Width of the search box and list (default 300). */
+  width?: number
 }) {
   const [q, setQ] = useState('')
   const list = options.filter((o) => o.toLowerCase().includes(q.toLowerCase()))
@@ -450,7 +456,7 @@ export function PickList({
   return (
     <Dialog title={title} onClose={onClose}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-        <SearchBar value={q} onChange={setQ} width={300} autoFocus onEnter={() => (list.length === 1 ? onPick(list[0]) : exact ? onPick(exact) : canAdd ? add() : undefined)} />
+        <SearchBar value={q} onChange={setQ} width={width} autoFocus onEnter={() => (list.length === 1 ? onPick(list[0]) : exact ? onPick(exact) : canAdd ? add() : undefined)} />
         {onAdd && (
           <button
             type="button"
@@ -468,18 +474,22 @@ export function PickList({
           </button>
         )}
       </div>
-      <div className="ma-listbox" style={{ height: 260, width: 300, marginTop: 6 }}>
+      <div className="ma-listbox" style={{ height: 260, width, marginTop: 6 }}>
         {list.length === 0 && !canAdd && <div className="li" style={{ color: '#888', cursor: 'default' }}>{onAdd ? `No records — type a new ${addLabel ?? 'entry'} above and press +` : 'No records'}</div>}
         {canAdd && (
           <div className="li" style={{ color: '#2e7d32', fontWeight: 'bold' }} onClick={add} title="Add it to the list">
             + Add &quot;{typed}&quot; as a new {addLabel ?? 'entry'}
           </div>
         )}
-        {list.map((o) => (
-          <div key={o} className="li" onDoubleClick={() => onPick(o)} onClick={() => onPick(o)}>
-            {o}
-          </div>
-        ))}
+        {list.map((o) => {
+          const note = detail?.[o]
+          return (
+            <div key={o} className="li" style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }} onDoubleClick={() => onPick(o)} onClick={() => onPick(o)}>
+              <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{o}</span>
+              {note && <span style={{ flexShrink: 0, color: /out of stock/i.test(note) ? '#c62828' : /in stock/i.test(note) ? '#2e7d32' : '#666', fontWeight: 'bold' }}>{note}</span>}
+            </div>
+          )
+        })}
       </div>
     </Dialog>
   )

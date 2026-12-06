@@ -1002,6 +1002,28 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
   const isService = mode === 'service'
   const products = useLiveQuery(() => db.products.filter((p) => p.active && (isService ? !p.trackStock : true)).toArray(), [isService], [] as Product[])
   const customers = useLiveQuery(() => db.customers.toArray(), [], [] as Customer[])
+  // Group identical names in the first picker, then let the cashier choose a
+  // specific SKU so the displayed stock matches the record the sale will use.
+  const medGroups = useMemo(() => {
+    const groups = new Map<string, { name: string; items: Product[]; stock: number; stockRecords: number; track: boolean }>()
+    for (const p of products) {
+      const key = p.name.trim().toUpperCase().replace(/\s+/g, ' ')
+      const g = groups.get(key)
+      if (g) {
+        g.items.push(p)
+        if (p.trackStock) {
+          g.stock += p.stock
+          g.stockRecords++
+          g.track = true
+        }
+      } else groups.set(key, { name: p.name.trim(), items: [p], stock: p.trackStock ? p.stock : 0, stockRecords: p.trackStock ? 1 : 0, track: p.trackStock })
+    }
+    return [...groups.values()].sort((a, b) => a.name.localeCompare(b.name))
+  }, [products])
+  const medStock = useMemo(
+    () => Object.fromEntries(medGroups.map((g) => [g.name, g.track ? `${g.stock > 0 ? `${g.stock} in stock` : 'OUT OF STOCK'}${g.stockRecords > 1 ? ` across ${g.stockRecords} records` : ''}` : ''])),
+    [medGroups],
+  )
   const [tab, setTab] = useState<'pay' | 'detail' | 'patient'>(isReturn ? 'pay' : 'detail')
   const blank = (): OLine => ({ key: `${Date.now()}-${Math.random()}`, name: '', form: '', instruction: '', qty: isService ? '1' : '0.0', cost: '', price: '', disc: '0.0', batch: '', expiry: '', taxable: !isService })
   const [lines, setLines] = useState<OLine[]>([blank()])
@@ -1015,7 +1037,7 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
   const [sms, setSms] = useState(false)
   const [all, setAll] = useState(false)
   const [saving, setSaving] = useState(false)
-  const [pick, setPick] = useState<{ kind: 'product'; key: string } | { kind: 'category' } | { kind: 'payable' } | { kind: 'location' } | null>(null)
+  const [pick, setPick] = useState<{ kind: 'product'; key: string } | { kind: 'product-record'; key: string; name: string } | { kind: 'category' } | { kind: 'payable' } | { kind: 'location' } | null>(null)
   const [adjust, setAdjust] = useState(false)
 
   useEffect(() => {
@@ -1108,8 +1130,10 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
     setLine(key, { productId: p.id, name: p.name, sku: p.sku, cost: c2(p.cost), price: c2(p.price), qty: cur && n(cur.qty) > 0 ? cur.qty : '1', taxable: p.taxable, batch: cur?.batch || (isService ? '' : p.location || '') })
   }
   const typedName = (key: string, name: string) => {
-    const p = products.find((x) => labelOf(x).toUpperCase() === name.trim().toUpperCase() || x.name.toUpperCase() === name.trim().toUpperCase())
-    if (p) takeProduct(key, p)
+    const normalize = (value: string) => value.trim().toUpperCase().replace(/\s+/g, ' ')
+    const t = normalize(name)
+    const matches = products.filter((x) => normalize(labelOf(x)) === t || normalize(x.name) === t)
+    if (matches.length === 1) takeProduct(key, matches[0])
     else setLine(key, { name, productId: undefined, sku: undefined })
   }
 
@@ -1472,8 +1496,8 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
             </table>
           )}
           <datalist id="ma-otc-products">
-            {products.map((p) => (
-              <option key={p.id} value={labelOf(p)} />
+            {medGroups.map((g) => (
+              <option key={g.name} value={g.name} />
             ))}
           </datalist>
         </div>
@@ -1586,15 +1610,40 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
       {pick?.kind === 'product' && (
         <PickList
           title={isService ? 'Service' : 'Medicine'}
-          options={[...products].sort((a, b) => a.name.localeCompare(b.name)).map(labelOf)}
+          options={medGroups.map((g) => g.name)}
+          detail={isService ? undefined : medStock}
+          width={isService ? 300 : 360}
           onClose={() => setPick(null)}
           onPick={(v) => {
-            const p = products.find((x) => labelOf(x) === v)
-            if (p) takeProduct(pick.key, p)
-            setPick(null)
+            const g = medGroups.find((x) => x.name === v)
+            if (g?.items.length === 1) {
+              takeProduct(pick.key, g.items[0])
+              setPick(null)
+            } else if (g) setPick({ kind: 'product-record', key: pick.key, name: g.name })
+            else setPick(null)
           }}
         />
       )}
+      {pick?.kind === 'product-record' && (() => {
+        const group = medGroups.find((g) => g.name === pick.name)
+        if (!group) return null
+        const options = group.items.map(labelOf)
+        const detail = Object.fromEntries(group.items.map((p) => [labelOf(p), p.trackStock ? (p.stock > 0 ? `${p.stock} in stock` : 'OUT OF STOCK') : 'Non-stock item']))
+        return (
+          <PickList
+            title={`${group.name} — select stock record`}
+            options={options}
+            detail={detail}
+            width={400}
+            onClose={() => setPick(null)}
+            onPick={(value) => {
+              const product = group.items.find((p) => labelOf(p) === value)
+              if (product) takeProduct(pick.key, product)
+              setPick(null)
+            }}
+          />
+        )
+      })()}
       {pick?.kind === 'category' && (
         <PickList
           title="Patient Category"
