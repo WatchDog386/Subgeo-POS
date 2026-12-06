@@ -38,10 +38,12 @@ export function MedicineNameInput({ value, onChange, placeholder, disabled, auto
   const listRef = useRef<HTMLUListElement>(null)
   const serverNames = useLiveQuery(() => db.medicineNames.filter((n) => n.active).toArray(), [], [] as MedicineNameRec[])
 
+  // Keyed by the lower-case name so matching is case-insensitive, but keep the
+  // name as written so picking one fills the field with its real casing.
   const known = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const m of MEDICINE_LIST) map.set(m.name.toLowerCase(), m.group)
-    for (const n of serverNames ?? []) if (n.group) map.set(n.name.toLowerCase(), n.group)
+    const map = new Map<string, { name: string; group: string | undefined }>()
+    for (const m of MEDICINE_LIST) map.set(m.name.toLowerCase(), { name: m.name, group: m.group })
+    for (const n of serverNames ?? []) map.set(n.name.toLowerCase(), { name: n.name, group: n.group || undefined })
     return map
   }, [serverNames])
 
@@ -50,17 +52,16 @@ export function MedicineNameInput({ value, onChange, placeholder, disabled, auto
     const out: { name: string; group: string | undefined; isNew: boolean }[] = []
     const seen = new Set<string>()
     if (q) {
-      const starts: string[] = []
-      const contains: string[] = []
-      for (const name of known.keys()) {
-        if (name.includes(q)) {
-          ;(name.startsWith(q) ? starts : contains).push(name)
-        }
+      const starts: { name: string; group: string | undefined }[] = []
+      const contains: { name: string; group: string | undefined }[] = []
+      for (const [key, rec] of known) {
+        if (key.includes(q)) (key.startsWith(q) ? starts : contains).push(rec)
       }
-      for (const name of [...starts, ...contains]) {
-        if (seen.has(name)) continue
-        seen.add(name)
-        out.push({ name, group: known.get(name), isNew: false })
+      for (const rec of [...starts, ...contains]) {
+        const key = rec.name.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        out.push({ name: rec.name, group: rec.group, isNew: false })
       }
       const exact = seen.has(q)
       if (!exact && q.length >= 2 && out.length < 8) {
@@ -68,7 +69,7 @@ export function MedicineNameInput({ value, onChange, placeholder, disabled, auto
       }
     }
     return out.slice(0, 8)
-  }, [q, known])
+  }, [q, known, value])
 
   useEffect(() => {
     if (open) setHighlight(Math.min(highlight, suggestions.length - 1))
@@ -76,8 +77,9 @@ export function MedicineNameInput({ value, onChange, placeholder, disabled, auto
 
   const pick = (item: { name: string; group: string | undefined; isNew: boolean }) => {
     setOpen(false)
-    inputRef.current?.focus()
+    setHighlight(-1)
     onChange(item.name, item.group)
+    inputRef.current?.focus()
     if (item.isNew) {
       void db.medicineNames.add({
         name: item.name.trim(),
@@ -95,7 +97,7 @@ export function MedicineNameInput({ value, onChange, placeholder, disabled, auto
     if (!open && (e.key === 'ArrowDown' || e.key === ' ')) return setOpen(true)
     if (e.key === 'ArrowDown') { e.preventDefault(); setHighlight((h) => (h + 1) % suggestions.length) }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setHighlight((h) => (h - 1 + suggestions.length) % suggestions.length) }
-    else if (e.key === 'Enter') { e.preventDefault(); const s = suggestions[highlight]; if (s) pick(s) }
+    else if (e.key === 'Enter') { e.preventDefault(); const s = suggestions[Math.max(0, highlight)]; if (s) pick(s) }
     else setOpen(true)
   }
 
@@ -130,7 +132,7 @@ export function MedicineNameInput({ value, onChange, placeholder, disabled, auto
             const label = s.isNew ? `Add “${s.name}” to medicine list` : s.name
             return (
               <li key={s.name + i}
-                onClick={() => pick(s)}
+                onMouseDown={(e) => { e.preventDefault(); pick(s) }}
                 onMouseEnter={() => setHighlight(i)}
                 className={`px-3 py-2 text-sm cursor-pointer ${active ? 'bg-brand-50 text-brand-700' : 'text-slate-700 hover:bg-slate-50'}`}
               >
