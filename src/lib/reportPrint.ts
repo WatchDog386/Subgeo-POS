@@ -47,10 +47,10 @@ export function printReport(opts: {
     }
   const cell = (c: PrintCol) => {
     if (!totalKeys.includes(c.key)) return ''
-    return withCommas(sums[c.key])
+    return withCommas(sums[c.key] ?? 0)
   }
   const footRow = (label: string) =>
-    `<tr class="foot"><td>${esc(label)}</td>${cols.slice(1).map(cell).join('')}</tr>`
+    `<tr class="foot"><td>${esc(label)}</td>${cols.slice(1).map((c) => `<td>${esc(cell(c))}</td>`).join('')}</tr>`
 
   const range = opts.from || opts.to ? ` ( ${opts.from || '01-01-2000'} To ${opts.to || '01-01-2100'} )` : ''
 

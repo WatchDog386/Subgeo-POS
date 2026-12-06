@@ -179,7 +179,7 @@ const REPORTS: Record<string, ReportDef> = {
         t.total += total
         return { date: dmy(s.createdAt), rec: billNo(s, d.billPrefix), cash: amt(cash), mpesa: amt(mpesa), card: amt(card), cheque: amt(cheque), total: amt(total) }
       })
-      if (rows.length) rows.push({ date: 'TOTAL', rec: '', cash: amt(t.cash), mpesa: amt(t.mpesa), card: amt(t.card), cheque: amt(t.cheque), total: amt(t.total) })
+      rows.push({ date: 'TOTAL', rec: '', cash: amt(t.cash), mpesa: amt(t.mpesa), card: amt(t.card), cheque: amt(t.cheque), total: amt(t.total) })
       return {
         cols: [C('date', 'Date', 100), C('rec', 'Rec No', 150), C('cash', 'Cash', 100, 'right'), C('mpesa', 'Mpesa', 100, 'right'), C('card', 'Credit Card', 100, 'right'), C('cheque', 'Cheque', 100, 'right'), C('total', 'Total Rec Amt', 130, 'right')],
         rows,
@@ -208,16 +208,24 @@ const REPORTS: Record<string, ReportDef> = {
     async run(from, to) {
       const d = await getMedDefaults()
       const sales = (await db.sales.orderBy('createdAt').toArray()).filter((s) => !s.refundOf && !s.serviceBill && inRange(s.createdAt, from, to))
+      let tQty = 0
+      let tAmount = 0
       const rows = sales.flatMap((s) =>
-        s.lines.map((l) => ({
-          date: dmy(s.createdAt),
-          bill: billNo(s, d.billPrefix),
-          name: l.name,
-          qty: String(l.qty),
-          rate: amt(l.unitPrice),
-          amount: amt(l.qty * l.unitPrice - l.discount),
-        })),
+        s.lines.map((l) => {
+          const amount = l.qty * l.unitPrice - l.discount
+          tQty += l.qty
+          tAmount += amount
+          return {
+            date: dmy(s.createdAt),
+            bill: billNo(s, d.billPrefix),
+            name: l.name,
+            qty: String(l.qty),
+            rate: amt(l.unitPrice),
+            amount: amt(amount),
+          }
+        }),
       )
+      rows.push({ date: 'TOTAL', bill: '', name: '', qty: String(Math.round(tQty * 1000) / 1000), rate: '', amount: amt(tAmount) })
       return {
         cols: [C('date', 'Date', 100), C('bill', 'Bill No.', 150), C('name', 'Product Name', 280), C('qty', 'Qty', 70, 'right'), C('rate', 'Rate', 100, 'right'), C('amount', 'Amount', 110, 'right')],
         rows,

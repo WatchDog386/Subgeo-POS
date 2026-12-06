@@ -222,7 +222,7 @@ const ADMIN_REPORTS: Record<string, ReportDef> = {
         t.total += total
         return { date: dmy(s.createdAt), rec: billNo(s, d.billPrefix), cash: amt(cash), mpesa: amt(mpesa), card: amt(card), cheque: amt(cheque), total: amt(total) }
       })
-      if (rows.length) rows.push({ date: 'TOTAL', rec: '', cash: amt(t.cash), mpesa: amt(t.mpesa), card: amt(t.card), cheque: amt(t.cheque), total: amt(t.total) })
+      rows.push({ date: 'TOTAL', rec: '', cash: amt(t.cash), mpesa: amt(t.mpesa), card: amt(t.card), cheque: amt(t.cheque), total: amt(t.total) })
       return {
         cols: [C('date', 'Date', 105), C('rec', 'Rec No', 150), C('cash', 'Cash', 100, 'right'), C('mpesa', 'Mpesa', 100, 'right'), C('card', 'Credit Card', 105, 'right'), C('cheque', 'Cheque', 110, 'right'), C('total', 'Total Rec Amt', 130, 'right')],
         rows,
@@ -281,18 +281,26 @@ const ADMIN_REPORTS: Record<string, ReportDef> = {
       const customers = await db.customers.toArray()
       const cName = new Map(customers.map((c) => [c.id!, c.name.toUpperCase()]))
       const sales = (await db.sales.orderBy('createdAt').toArray()).filter((s) => !s.refundOf && !s.serviceBill && inRange(s.createdAt, from, to))
+      let tQty = 0
+      let tAmount = 0
       const rows = sales.flatMap((s) =>
-        s.lines.map((l) => ({
-          doc: billNo(s, d.billPrefix),
-          date: dmy(s.createdAt),
-          patient: s.patientName || (s.customerId !== undefined ? (cName.get(s.customerId) ?? d.patientCategory) : d.patientCategory),
-          age: s.patientAge || '-',
-          med: l.name,
-          qty: String(l.qty),
-          rate: amt(l.unitPrice),
-          amount: amt(l.qty * l.unitPrice - l.discount),
-        })),
+        s.lines.map((l) => {
+          const amount = l.qty * l.unitPrice - l.discount
+          tQty += l.qty
+          tAmount += amount
+          return {
+            doc: billNo(s, d.billPrefix),
+            date: dmy(s.createdAt),
+            patient: s.patientName || (s.customerId !== undefined ? (cName.get(s.customerId) ?? d.patientCategory) : d.patientCategory),
+            age: s.patientAge || '-',
+            med: l.name,
+            qty: String(l.qty),
+            rate: amt(l.unitPrice),
+            amount: amt(amount),
+          }
+        }),
       )
+      rows.push({ doc: 'TOTAL', date: '', patient: '', age: '', med: '', qty: String(Math.round(tQty * 1000) / 1000), rate: '', amount: amt(tAmount) })
       return {
         cols: [C('doc', 'DOC NO', 105), C('date', 'DATE', 100), C('patient', 'PATIENT NAME', 120), C('age', 'AGE', 100), C('med', 'MEDICINE', 100), C('qty', 'QTY', 100), C('rate', 'RATE', 155, 'right'), C('amount', 'AMT', 400, 'right')],
         rows,
