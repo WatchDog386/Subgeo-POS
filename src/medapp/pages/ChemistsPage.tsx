@@ -21,6 +21,7 @@ interface BranchStats extends Branch {
   lastSale: number | null
   products: number
   stockValue: number
+  expectedValue: number
   lowStock: number
   outOfStock: number
   owing: number
@@ -94,6 +95,7 @@ export default function ChemistsPage() {
             lastSale: null,
             products: 0,
             stockValue: 0,
+            expectedValue: 0,
             lowStock: 0,
             outOfStock: 0,
             owing: 0,
@@ -105,7 +107,7 @@ export default function ChemistsPage() {
       ),
     [branches, stats],
   )
-  const total = (k: 'todaySales' | 'todayCount' | 'monthSales' | 'stockValue' | 'lowStock' | 'outOfStock' | 'owing' | 'products') =>
+  const total = (k: 'todaySales' | 'todayCount' | 'monthSales' | 'stockValue' | 'expectedValue' | 'lowStock' | 'outOfStock' | 'owing' | 'products') =>
     rows.filter((r) => r.active).reduce((s, r) => s + (r[k] ?? 0), 0)
   const selected = rows.find((r) => r.id === sel)
 
@@ -143,6 +145,7 @@ export default function ChemistsPage() {
             C('bills', 'Bills', 45, 'right'),
             C('month', 'Month Sales', 100, 'right'),
             C('stock', 'Stock Value', 100, 'right'),
+            C('expected', 'Expected Amount', 120, 'right'),
             C('meds', 'Medicines', 70, 'right'),
             C('low', 'Low', 45, 'right'),
             C('out', 'Out', 45, 'right'),
@@ -162,6 +165,7 @@ export default function ChemistsPage() {
                 bills: r.todayCount,
                 month: amt(r.monthSales),
                 stock: amt(r.stockValue),
+                expected: amt(r.expectedValue),
                 meds: r.products,
                 low: r.lowStock ? <b style={{ color: '#b45309' }}>{r.lowStock}</b> : 0,
                 out: r.outOfStock ? <b style={{ color: '#c00' }}>{r.outOfStock}</b> : 0,
@@ -180,6 +184,7 @@ export default function ChemistsPage() {
                 bills: <b>{total('todayCount')}</b>,
                 month: <b>{amt(total('monthSales'))}</b>,
                 stock: <b>{amt(total('stockValue'))}</b>,
+                expected: <b>{amt(total('expectedValue'))}</b>,
                 meds: <b>{total('products')}</b>,
                 low: <b>{total('lowStock')}</b>,
                 out: <b>{total('outOfStock')}</b>,

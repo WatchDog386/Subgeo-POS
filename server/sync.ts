@@ -452,6 +452,8 @@ syncRouter.get('/admin/overview', requireAuth, requireOwner, (req, res) => {
          SUM(CASE WHEN json_extract(data, '$.trackStock') THEN 1 ELSE 0 END) AS products,
          SUM(CASE WHEN json_extract(data, '$.trackStock') AND json_extract(data, '$.stock') > 0
                   THEN json_extract(data, '$.stock') * json_extract(data, '$.cost') ELSE 0 END) AS stockValue,
+         SUM(CASE WHEN json_extract(data, '$.trackStock') AND json_extract(data, '$.stock') > 0
+                  THEN json_extract(data, '$.stock') * json_extract(data, '$.price') ELSE 0 END) AS expectedValue,
          SUM(CASE WHEN json_extract(data, '$.active') AND json_extract(data, '$.trackStock')
                    AND json_extract(data, '$.stock') <= json_extract(data, '$.reorderLevel') THEN 1 ELSE 0 END) AS lowStock,
          SUM(CASE WHEN json_extract(data, '$.trackStock') AND json_extract(data, '$.stock') <= 0 THEN 1 ELSE 0 END) AS outOfStock
@@ -459,7 +461,7 @@ syncRouter.get('/admin/overview', requireAuth, requireOwner, (req, res) => {
        WHERE tbl = 'products' AND deleted = 0
        GROUP BY scope`,
     )
-    .all() as { scope: number; products: number; stockValue: number | null; lowStock: number; outOfStock: number }[]
+    .all() as { scope: number; products: number; stockValue: number | null; expectedValue: number | null; lowStock: number; outOfStock: number }[]
 
   const owing = sql
     .prepare(
@@ -506,6 +508,7 @@ syncRouter.get('/admin/overview', requireAuth, requireOwner, (req, res) => {
         lastSale: s?.lastSale ?? null,
         products: k?.products ?? 0,
         stockValue: k?.stockValue ?? 0,
+        expectedValue: k?.expectedValue ?? 0,
         lowStock: k?.lowStock ?? 0,
         outOfStock: k?.outOfStock ?? 0,
         owing: by(owing, b.id)?.owing ?? 0,
