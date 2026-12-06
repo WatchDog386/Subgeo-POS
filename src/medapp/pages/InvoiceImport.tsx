@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
 import { db } from '../../db/db'
-import { api } from '../../db/sync'
+import { api, useSyncState } from '../../db/sync'
 import { logActivity } from '../../db/logs'
 import type { DocLine, DocRecord, Product, Supplier } from '../../db/types'
 import { toCents } from '../../lib/money'
@@ -130,12 +130,50 @@ type SavedUploadReview =
   | { kind: 'stock'; fileName: string; stock: StockReportLine[]; form?: StockReviewForm }
 type SavedUploadDraft = { version: 1; savedAt: number; review: SavedUploadReview }
 
-const UPLOAD_DRAFT_KEY = '_local:invoiceUploadDraft'
-const UPLOAD_DRAFT_FILE_KEY = '_local:invoiceUploadFile'
+// These keys are NOT prefixed `_local:`, so the draft syncs to the server and
+// the other tills on this chemist can resume the same unfinished upload.
+const UPLOAD_DRAFT_KEY = 'medapp:invoiceUploadDraft'
+const UPLOAD_DRAFT_FILE_KEY = 'medapp:invoiceUploadFile'
+// Older builds saved the draft under local-only keys; migrate them on load so
+// an upload already sitting on this device is shared too.
+const LEGACY_UPLOAD_DRAFT_KEY = '_local:invoiceUploadDraft'
+const LEGACY_UPLOAD_DRAFT_FILE_KEY = '_local:invoiceUploadFile'
 const UPLOAD_DRAFT_EVENT = 'medapp:invoice-upload-draft-changed'
 
 function notifyUploadDraftChanged() {
   window.dispatchEvent(new Event(UPLOAD_DRAFT_EVENT))
+}
+
+let legacyDraftMigrated: Promise<void> | null = null
+let legacyDraftDb: unknown = null
+function migrateLegacyUploadDraft(): Promise<void> {
+  // `db` is a live binding that changes when the admin switches chemist, so
+  // redo the migration for each database the till opens.
+  if (legacyDraftDb === db && legacyDraftMigrated) return legacyDraftMigrated
+  legacyDraftDb = db
+  const target = db
+  legacyDraftMigrated = (async () => {
+    try {
+      await target.transaction('rw', target.kv, async () => {
+        const [oldMeta, oldFile, newMeta, newFile] = await Promise.all([
+          target.kv.get(LEGACY_UPLOAD_DRAFT_KEY),
+          target.kv.get(LEGACY_UPLOAD_DRAFT_FILE_KEY),
+          target.kv.get(UPLOAD_DRAFT_KEY),
+          target.kv.get(UPLOAD_DRAFT_FILE_KEY),
+        ])
+        if (!oldMeta && !oldFile) return
+        // Keep a draft that already synced from another till.
+        if (oldMeta && !newMeta) await target.kv.put({ key: UPLOAD_DRAFT_KEY, value: oldMeta.value })
+        if (oldFile && !newFile) await target.kv.put({ key: UPLOAD_DRAFT_FILE_KEY, value: oldFile.value })
+        await target.kv.delete(LEGACY_UPLOAD_DRAFT_KEY)
+        await target.kv.delete(LEGACY_UPLOAD_DRAFT_FILE_KEY)
+      })
+      notifyUploadDraftChanged()
+    } catch {
+      legacyDraftMigrated = null
+    }
+  })()
+  return legacyDraftMigrated
 }
 
 const norm = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim()
@@ -643,6 +681,9 @@ export function useInvoiceUpload(onDone?: () => void) {
   const [savedDraft, setSavedDraft] = useState<UploadReview | null>(null)
   const [draftLoaded, setDraftLoaded] = useState(false)
   const [draftPrompt, setDraftPrompt] = useState(false)
+  const lastSeenSavedAt = useRef<number | undefined>(undefined)
+  const savedDraftSig = useRef('')
+  const sync = useSyncState()
   const replaceReview = (next: UploadReview | null) => {
     reviewRef.current = next
     setReview(next)
@@ -673,31 +714,28 @@ export function useInvoiceUpload(onDone?: () => void) {
     const file = fileRow?.value as { name?: string; data?: string } | undefined
     if (value?.version === 1 && value.review && file?.name && file.data) {
       const restored = { ...value.review, file: { name: file.name, data: file.data } } as UploadReview
-      setSavedDraft(restored)
-      if (prompt && !reviewRef.current) setDraftPrompt(true)
+      const changed = value.savedAt !== lastSeenSavedAt.current
+      lastSeenSavedAt.current = value.savedAt
+      const sig = `${value.savedAt}|${file.name}|${file.data.length}`
+      if (sig !== savedDraftSig.current) {
+        savedDraftSig.current = sig
+        setSavedDraft(restored)
+      }
+      if (prompt && changed && !reviewRef.current) setDraftPrompt(true)
       return
     }
+    lastSeenSavedAt.current = undefined
+    savedDraftSig.current = ''
     setSavedDraft(null)
-    setDraftPrompt(false)
+    if (!reviewRef.current) setDraftPrompt(false)
   }
   useEffect(() => {
     let live = true
     void (async () => {
       try {
-        const [meta, fileRow] = await Promise.all([db.kv.get(UPLOAD_DRAFT_KEY), db.kv.get(UPLOAD_DRAFT_FILE_KEY)])
-        const value = meta?.value as SavedUploadDraft | undefined
-        const file = fileRow?.value as { name?: string; data?: string } | undefined
+        await migrateLegacyUploadDraft()
         if (!live) return
-        if (value?.version === 1 && value.review && file?.name && file.data) {
-          const restored = { ...value.review, file: { name: file.name, data: file.data } } as UploadReview
-          setSavedDraft(restored)
-          setDraftPrompt(true)
-        } else if (meta || fileRow) {
-          await db.transaction('rw', db.kv, async () => {
-            await db.kv.delete(UPLOAD_DRAFT_KEY)
-            await db.kv.delete(UPLOAD_DRAFT_FILE_KEY)
-          })
-        }
+        await refreshSavedDraft(true)
       } catch {
         if (live) toast('Could not load the saved invoice review', 'error')
       } finally {
@@ -713,6 +751,13 @@ export function useInvoiceUpload(onDone?: () => void) {
       window.removeEventListener(UPLOAD_DRAFT_EVENT, onDraftChanged)
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A draft saved on another till arrives through sync; pick it up here so the
+  // resume prompt can appear on this device too.
+  useEffect(() => {
+    if (!draftLoaded) return
+    void refreshSavedDraft(true).catch(() => {})
+  }, [sync.lastSyncAt, draftLoaded]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const updateInvoiceForm = async (form: InvoiceReviewForm) => {
     const current = reviewRef.current
