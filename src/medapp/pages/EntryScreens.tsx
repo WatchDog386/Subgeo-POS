@@ -1213,6 +1213,24 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
         if (p?.trackStock && q > p.stock) throw new Error(`Only ${p.stock} of ${p.name} in stock — check the quantity, or receive the stock first`)
       }
     }
+    // A bill is sold between the medicine's Best Price (floor) and Selling Price
+    // (ceiling): the seller may come down from the selling price, never below the
+    // best price, and never above the selling price.
+    if (!isService && !isReturn) {
+      for (const { l, c } of filled) {
+        if (l.productId === undefined) continue
+        const p = products.find((x) => x.id === l.productId) ?? (await db.products.get(l.productId))
+        if (!p) continue
+        if (p.minPrice && c.price + 0.5 < p.minPrice) {
+          setTab('detail')
+          throw new Error(`${p.name}: cannot be sold below its Best Price KES ${c2(p.minPrice)} (here ${c2(c.price)})`)
+        }
+        if (p.price && c.price > p.price + 0.5) {
+          setTab('detail')
+          throw new Error(`${p.name}: cannot be sold above its Selling Price KES ${c2(p.price)} (here ${c2(c.price)})`)
+        }
+      }
+    }
     if (!payableMethod) {
       setTab('patient')
       throw new Error('PATIENT INFORMATION: pick Payable By from the list')
