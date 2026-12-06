@@ -82,17 +82,17 @@ export function BestCell({ product, width, onUse }: { product?: Product; width: 
   )
 }
 
-export function Cell({ value, onChange, width, right, readOnly, placeholder, inputRef, onEnter, label }: { value: string; onChange?: (v: string) => void; width: number; right?: boolean; readOnly?: boolean; placeholder?: string; inputRef?: React.Ref<HTMLInputElement>; onEnter?: () => void; label?: string }) {
+export function Cell({ value, onChange, width, right, readOnly, placeholder, inputRef, onEnter, label, title, style }: { value: string; onChange?: (v: string) => void; width: number; right?: boolean; readOnly?: boolean; placeholder?: string; inputRef?: React.Ref<HTMLInputElement>; onEnter?: () => void; label?: string; title?: string; style?: CSSProperties }) {
   return (
     <input
       ref={inputRef}
       className="ma-input"
-      style={{ width, textAlign: right ? 'right' : undefined, background: readOnly ? '#f4f4f4' : undefined }}
+      style={{ width, textAlign: right ? 'right' : undefined, background: readOnly ? '#f4f4f4' : undefined, ...style }}
       value={value}
       readOnly={readOnly}
       placeholder={placeholder}
       aria-label={label}
-      title={placeholder ?? label}
+      title={title ?? placeholder ?? label}
       onChange={(e) => onChange?.(e.target.value)}
       onKeyDown={(e) => e.key === 'Enter' && onEnter?.()}
       onFocus={(e) => e.target.select()}
@@ -1457,6 +1457,7 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
               </tbody>
             </table>
           ) : (
+            <>
             <table style={{ borderCollapse: 'separate', borderSpacing: '6px 4px' }}>
               <thead>
                 <tr>
@@ -1470,6 +1471,8 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
               <tbody>
                 {lines.map((l, i) => {
                   const c = calc[i]
+                  const prod = l.productId !== undefined ? products.find((x) => x.id === l.productId) : undefined
+                  const range = prod ? `${c2(prod.minPrice ?? prod.price)} to ${c2(prod.price)}` : undefined
                   return (
                     <tr key={l.key} style={{ verticalAlign: 'top' }}>
                       <td style={{ fontSize: 11, paddingTop: 4 }}>{i + 1}</td>
@@ -1490,9 +1493,31 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                       <td><Cell value={l.qty} onChange={(v) => setLine(l.key, { qty: v })} width={W.qty} right label="Qty" placeholder={l.max !== undefined ? `max ${l.max}` : undefined} /></td>
                       <td><Cell value={l.cost} onChange={(v) => setLine(l.key, { cost: v })} width={W.cost} right readOnly={readOnlyPrice} label="Cost Rate" /></td>
                       <td><Cell value={c2(c.totalCost)} width={W.tcost} right readOnly label="Total Cost" /></td>
-                      <td><Cell value={l.price} onChange={(v) => setLine(l.key, { price: v })} width={W.price} right readOnly={readOnlyPrice} label="Selling Price" /></td>
                       <td>
-                        <BestCell product={l.productId !== undefined ? products.find((x) => x.id === l.productId) : undefined} width={W.price} onUse={readOnlyPrice ? undefined : (b) => setLine(l.key, { price: c2(b), disc: '0.00' })} />
+                        <Cell
+                          value={l.price}
+                          onChange={(v) => setLine(l.key, { price: v })}
+                          width={W.price}
+                          right
+                          readOnly={readOnlyPrice}
+                          label="Selling Price"
+                          title={range ? `Selling Price: type any amount from the Best Price to the Retail Sale Price (${range}), e.g. a price in between` : 'Selling Price: the amount to charge'}
+                          style={!readOnlyPrice ? { background: '#eaf4ff' } : undefined}
+                        />
+                      </td>
+                      <td>
+                        <BestCell
+                          product={prod}
+                          width={W.price}
+                          onUse={
+                            readOnlyPrice
+                              ? undefined
+                              : (b) => {
+                                  setLine(l.key, { price: c2(b), disc: '0.00' })
+                                  toast(`Selling Price set to Best Price ${c2(b)} — type a higher amount in the blue Selling Price box to charge more (up to ${c2(prod?.price ?? b)})`)
+                                }
+                          }
+                        />
                       </td>
                       <td><Cell value={c2(c.amount)} width={W.amt} right readOnly label="Amount" /></td>
                       <td><Cell value={l.batch} onChange={(v) => setLine(l.key, { batch: v.toUpperCase() })} width={W.batch} placeholder="Batch no." label="Batch No" /></td>
@@ -1512,6 +1537,12 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                 </tr>
               </tbody>
             </table>
+            {!isReturn && (
+              <div className="ma-label" style={{ margin: '4px 0 0 36px', fontSize: 10 }}>
+                Selling Price (blue box): type any amount from the yellow Best Price up to the Retail Sale Price — e.g. 380.00 between 350.00 and 400.00. Amount and SUM use the price you type.
+              </div>
+            )}
+            </>
           )}
           <datalist id="ma-otc-products">
             {medGroups.map((g) => (
