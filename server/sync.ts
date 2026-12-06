@@ -529,6 +529,144 @@ syncRouter.get('/admin/products', requireAuth, requireOwner, (req, res) => {
   res.json(listTable<Product>('products', branchId).sort((a, b) => a.name.localeCompare(b.name)))
 })
 
+function medicineNameTokens(value: string): string[] {
+  return value
+    .toUpperCase()
+    .replace(/(\d)\s*['’]?\s*S\b/g, '$1S')
+    .replace(/(\d+)\s*[X×]\s*(\d+)/g, '$1X$2')
+    .replace(/(\d+(?:\.\d+)?)\s*(MG|MCG|GM|G|ML|IU|%)(?=\b)/g, '$1$2')
+    .replace(/\bTABLETS?\b|\bTABS?\b/g, ' TAB ')
+    .replace(/\bCAPSULES?\b|\bCAPS?\b/g, ' CAP ')
+    .replace(/\bSUSPENSIONS?\b/g, ' SUSP ')
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+}
+
+function medicineNameSimilarity(a: string[], b: string[]): number {
+  if (!a.length || !b.length) return 0
+  const remaining = new Set(b.map((_, i) => i))
+  let matched = 0
+  for (const token of a) {
+    let bestIndex = -1
+    let best = 0
+    for (const index of remaining) {
+      const other = b[index]
+      if (token === other) {
+        bestIndex = index
+        best = 1
+        break
+      }
+      // Never fuzzy-match a different strength, volume, pack count, or multiplier.
+      if (/\d/.test(token) || /\d/.test(other) || Math.min(token.length, other.length) < 5) continue
+      const max = Math.max(token.length, other.length)
+      let prev = Array.from({ length: other.length + 1 }, (_, i) => i)
+      for (let i = 1; i <= token.length; i++) {
+        const next = [i]
+        for (let j = 1; j <= other.length; j++) {
+          next[j] = Math.min(next[j - 1] + 1, prev[j] + 1, prev[j - 1] + (token[i - 1] === other[j - 1] ? 0 : 1))
+        }
+        prev = next
+      }
+      const similarity = 1 - prev[other.length] / max
+      if (similarity > best) {
+        best = similarity
+        bestIndex = index
+      }
+    }
+    if (bestIndex >= 0 && best >= 0.8) {
+      matched += best
+      remaining.delete(bestIndex)
+    }
+  }
+  return (2 * matched) / (a.length + b.length)
+}
+
+/** Search all chemists for likely identities; prices remain attached to their source branch. */
+syncRouter.post('/admin/match-medicines', requireAuth, requireOwner, (req, res) => {
+  const items = Array.isArray(req.body?.items) ? (req.body.items as { key?: unknown; code?: unknown; name?: unknown }[]) : []
+  if (items.length > 500) {
+    res.status(400).json({ error: 'Match at most 500 invoice lines at a time' })
+    return
+  }
+  const catalogue = branches().flatMap((branch) => {
+    const docs = listTable<Rec>('docs', branch.id!).filter((d) => d.slug === 'medicine')
+    const allProducts = listTable<Product & { id: number }>('products', branch.id!)
+    return allProducts
+      .filter((p) => p.archivedAt === undefined && p.active && p.trackStock && !/^SRV-/i.test(p.sku))
+      .map((p) => {
+        const sku = p.sku.trim().toUpperCase()
+        const name = p.name.trim().toUpperCase()
+        const doc = docs.find((d) => {
+          const values = (d.values ?? {}) as Rec
+          return String(values.docNo ?? '').trim().toUpperCase() === sku || String(values.name ?? '').trim().toUpperCase() === name
+        })
+        const values = (doc?.values ?? {}) as Rec
+        const wholeKes = Number(String(values.whole ?? '').replace(/,/g, '').trim())
+        return {
+          id: p.id,
+          branchId: branch.id!,
+          branchNumber: branch.number,
+          branchName: branch.name,
+          branchCode: chemCode(branch.number),
+          isHq: branch.number === HQ_NUMBER,
+          sku: p.sku,
+          barcode: p.barcode,
+          name: p.name,
+          categoryId: p.categoryId,
+          brand: p.brand,
+          partNumber: p.partNumber,
+          fitment: p.fitment ?? [],
+          reorderLevel: p.reorderLevel,
+          maxStock: p.maxStock,
+          taxable: p.taxable,
+          serialized: p.serialized,
+          trackStock: p.trackStock,
+          price: p.price,
+          minPrice: p.minPrice,
+          updatedAt: p.updatedAt,
+          packSize: Math.max(0, Math.round(Number(values.packSize) || 0)) || undefined,
+          sellBy: Math.max(0, Math.round(Number(values.sellBy) || 0)) || undefined,
+          wholeCents: Number.isFinite(wholeKes) && wholeKes > 0 ? Math.round(wholeKes * 100) : undefined,
+          uom: String(values.uom ?? ''),
+        }
+      })
+  })
+
+  const results = items.map((item) => {
+    const key = Number(item.key)
+    const nameTokens = medicineNameTokens(String(item.name ?? ''))
+    const nameKey = nameTokens.join(' ')
+    const code = String(item.code ?? '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '')
+    const candidates = catalogue.flatMap((product) => {
+      const productTokens = medicineNameTokens(product.name)
+      const productKey = productTokens.join(' ')
+      const productCodes = [product.sku, product.barcode ?? ''].map((x) => x.trim().toUpperCase().replace(/[^A-Z0-9]+/g, ''))
+      const codeMatch = !!code && productCodes.includes(code)
+      const exactName = !!nameKey && nameKey === productKey
+      const similarity = medicineNameSimilarity(nameTokens, productTokens)
+      const critical = (tokens: string[]) => tokens.filter((token) =>
+        (/\d/.test(token) && /(?:MG|MCG|GM|G|ML|IU|%|S)$/.test(token)) || /^\d+X\d+$/.test(token),
+      ).sort()
+      const leftCritical = critical(nameTokens)
+      const rightCritical = critical(productTokens)
+      const criticalMatch = leftCritical.length === rightCritical.length && leftCritical.every((token, i) => token === rightCritical[i])
+      const automatic = exactName || (criticalMatch && ((codeMatch && similarity >= 0.78) || similarity >= 0.92))
+      if (!exactName && similarity < 0.35) return []
+      return [{
+        ...product,
+        score: (exactName ? 1000 : codeMatch ? 800 : 500) + Math.round(similarity * 100),
+        auto: automatic,
+        matchReason: exactName ? 'Exact medicine name' : codeMatch ? 'Item code and similar medicine name' : 'Similar medicine name',
+      }]
+    })
+    candidates.sort((a, b) => b.score - a.score || Number(b.isHq) - Number(a.isHq) || b.updatedAt - a.updatedAt || a.branchNumber - b.branchNumber)
+    return { key: Number.isInteger(key) ? key : item.key, candidates: candidates.slice(0, 8) }
+  })
+  res.json({ results })
+})
+
 /** HQ medicine prices are defaults only; each chemist saves its own editable prices. */
 syncRouter.get('/price-defaults/hq', requireAuth, (_req, res) => {
   const hq = listTable<Branch>('branches', 0).find((b) => b.number === HQ_NUMBER)

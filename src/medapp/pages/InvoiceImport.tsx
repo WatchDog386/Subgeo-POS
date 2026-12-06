@@ -25,6 +25,14 @@ export type ImportLine = {
   cost: string
   /** Matched medicine; undefined = create a new one. */
   productId?: number
+  /** Cross-chemist catalogue matches offered for this invoice line. */
+  catalogMatches?: BranchMedicineMatch[]
+  /** Selected catalogue identity when this chemist does not have the medicine yet. */
+  catalogMatch?: BranchMedicineMatch
+  /** Buyer explicitly chose to create a separate item. */
+  forceNew?: boolean
+  /** Cross-chemist lookup succeeded (or returned no candidates). */
+  catalogSearched?: boolean
   /** Selling price of one unit (KES); blank = keep the current one / from the markup. */
   price: string
   /** Whole-sale price per unit (KES); blank = keep the current branch price. */
@@ -39,13 +47,47 @@ export type ImportLine = {
   perPack: string
   sellBy: number
   /** Where Pcs/Pack came from: the description, this medicine's last invoice, typed, or not found. */
-  from: 'invoice' | 'medicine' | 'typed' | 'none'
+  from: 'invoice' | 'medicine' | 'branch' | 'typed' | 'none'
   /**
    * A medicine stocked before pack sizes were recorded (counted per pack):
    * turn its old stock into units and its prices into per-unit prices first.
    */
   convert: boolean
 }
+
+/** A saved medicine from another chemist, returned by the admin catalogue matcher. */
+type BranchMedicineMatch = {
+  id: number
+  branchId: number
+  branchNumber: number
+  branchName: string
+  branchCode: string
+  isHq: boolean
+  sku: string
+  barcode?: string
+  name: string
+  categoryId?: number
+  brand?: string
+  partNumber?: string
+  fitment: string[]
+  reorderLevel: number
+  maxStock?: number
+  taxable: boolean
+  serialized: boolean
+  trackStock: boolean
+  price: number
+  minPrice?: number
+  updatedAt: number
+  packSize?: number
+  sellBy?: number
+  wholeCents?: number
+  uom: string
+  score: number
+  auto: boolean
+  matchReason: string
+}
+
+type BranchMedicineMatchResponse = { results: { key: number; candidates: BranchMedicineMatch[] }[] }
 
 /** One line from a chemist's exported stock report (XLS/XLSX). */
 export type StockReportLine = {
@@ -222,6 +264,9 @@ export async function receiveStockReport(input: {
     priceCents?: number
     wholeCents?: number
     bestCents?: number
+    priceTouched?: boolean
+    wholeTouched?: boolean
+    bestTouched?: boolean
     productId?: number
     taxable: boolean
   }[]
@@ -335,13 +380,33 @@ export async function receiveStockReport(input: {
 /** Medicine already in stock for an invoice line: same item code, else same name. */
 export function matchProduct(products: Product[], code: string | undefined, name: string): Product | undefined {
   const available = products.filter((p) => p.archivedAt === undefined)
+  const n = norm(name)
+  // Prefer the full medicine name before checking a supplier's code. Suppliers
+  // can reuse a code for a different strength or pack.
+  const byName = n ? available.find((p) => norm(p.name) === n) : undefined
+  if (byName) return byName
   const c = (code ?? '').trim().toUpperCase()
   if (c) {
     const byCode = available.find((p) => p.sku.trim().toUpperCase() === c || (p.barcode ?? '').trim().toUpperCase() === c)
-    if (byCode) return byCode
+    if (byCode && n && norm(byCode.name) === n) return byCode
   }
-  const n = norm(name)
-  return available.find((p) => norm(p.name) === n)
+  return undefined
+}
+
+function branchMatchKey(match: BranchMedicineMatch): string {
+  return `${match.branchId}:${match.id}`
+}
+
+function localProductForMatch(match: BranchMedicineMatch, products: Product[]): Product | undefined {
+  const sku = match.sku.trim().toUpperCase()
+  const name = norm(match.name)
+  return products.find((p) => p.archivedAt === undefined && norm(p.name) === name)
+    ?? products.find((p) => p.archivedAt === undefined && p.sku.trim().toUpperCase() === sku && norm(p.name) === name)
+}
+
+function branchUnitPrice(cents: number | undefined, sourceSellBy: number | undefined, targetSellBy: number): number | undefined {
+  if (!cents || cents <= 0) return undefined
+  return Math.round(cents * (targetSellBy / Math.max(1, sourceSellBy ?? 1)))
 }
 
 /**
@@ -409,7 +474,14 @@ export async function receiveInvoice(input: {
     priceCents?: number
     wholeCents?: number
     bestCents?: number
+    priceTouched?: boolean
+    wholeTouched?: boolean
+    bestTouched?: boolean
     productId?: number
+    /** Another chemist's catalogue identity, used to create the same medicine locally. */
+    template?: BranchMedicineMatch
+    uom?: string
+    forceNew?: boolean
     vat: boolean
     packs?: number
     perPack?: number
@@ -444,6 +516,18 @@ export async function receiveInvoice(input: {
     for (const l of input.lines) {
       if (l.qty <= 0) throw new Error(`${l.name}: quantity must be above 0`)
       let p = l.productId !== undefined ? await db.products.get(l.productId) : undefined
+      if (!p) {
+        const available = await db.products.toArray()
+        const targetName = norm(l.template?.name ?? l.name)
+        const templateSku = l.template?.sku.trim().toUpperCase()
+        p = available.find((candidate) => candidate.archivedAt === undefined && norm(candidate.name) === targetName)
+          ?? (templateSku ? available.find((candidate) => candidate.archivedAt === undefined && candidate.sku.trim().toUpperCase() === templateSku && norm(candidate.name) === targetName) : undefined)
+          ?? (!l.template && !l.forceNew ? matchProduct(available, l.code, l.name) : undefined)
+      }
+      const existingAtStart = !!p
+      const priceWasEdited = l.priceTouched ?? (l.productId !== undefined)
+      const bestWasEdited = l.bestTouched ?? (l.productId !== undefined)
+      const wholeWasEdited = l.wholeTouched ?? (l.productId !== undefined)
       if (p) {
         if (p.archivedAt !== undefined) throw new Error(`${p.name} is in the recycle bin; restore it before receiving stock`)
         // Old stock in packs → units, and its prices per unit, before adding this delivery.
@@ -457,30 +541,35 @@ export async function receiveInvoice(input: {
           stock: p.stock + l.qty,
           cost: l.costCents,
           supplierId: p.supplierId ?? supplier?.id,
-          ...(l.priceCents && l.priceCents > 0 ? { price: l.priceCents } : {}),
-          ...(l.bestCents && l.bestCents > 0 ? { minPrice: l.bestCents } : {}),
+          ...(priceWasEdited && l.priceCents && l.priceCents > 0 ? { price: l.priceCents } : {}),
+          ...(bestWasEdited && l.bestCents && l.bestCents > 0 ? { minPrice: l.bestCents } : {}),
           updatedAt: now,
         })
         p = await db.products.get(p.id!)
         updated++
       } else {
         if (!l.priceCents || l.priceCents <= 0) throw new Error(`${l.name}: set a selling price (or a markup %) for this new medicine`)
-        let sku = (l.code ?? '').trim().toUpperCase()
-        if (!sku || (await db.products.where('sku').equals(sku).first())) sku = `${sku || 'MED'}-${now.toString(36).toUpperCase()}-${added}`
+        let sku = (l.template?.sku ?? l.code ?? '').trim().toUpperCase()
+        const skuCollision = sku ? (await db.products.toArray()).some((product) => product.sku.trim().toUpperCase() === sku) : false
+        if (!sku || skuCollision) sku = `${sku || 'MED'}-${now.toString(36).toUpperCase()}-${added}`
         const id = (await db.products.add({
           sku,
-          name: l.name.trim().toUpperCase(),
-          barcode: sku,
-          fitment: [],
+          name: (l.template?.name ?? l.name).trim().toUpperCase(),
+          barcode: l.template?.barcode || l.code?.trim() || sku,
+          categoryId: l.template?.categoryId,
+          brand: l.template?.brand,
+          partNumber: l.template?.partNumber,
+          fitment: l.template?.fitment ?? [],
           cost: l.costCents,
           price: l.priceCents,
           minPrice: l.bestCents && l.bestCents > 0 ? l.bestCents : undefined,
           stock: l.qty,
+          // Reorder and maximum levels belong to the receiving chemist.
           reorderLevel: 0,
           supplierId: supplier?.id,
           taxable: l.vat,
-          serialized: false,
-          trackStock: true,
+          serialized: l.template?.serialized ?? false,
+          trackStock: l.template?.trackStock ?? true,
           active: true,
           createdAt: now,
           updatedAt: now,
@@ -513,9 +602,10 @@ export async function receiveInvoice(input: {
           ...(doc?.values ?? { docNo: p!.sku, name: p!.name.toUpperCase(), type: 'S' }),
           packSize: String(l.perPack),
           sellBy: String(l.sellBy ?? 1),
+          ...(l.uom?.trim() ? { uom: l.uom.trim().toUpperCase() } : {}),
           cost: (l.costCents / 100).toFixed(2),
           retail: (p!.price / 100).toFixed(2),
-          ...(l.wholeCents !== undefined ? { whole: (l.wholeCents / 100).toFixed(2) } : {}),
+          ...(l.wholeCents !== undefined && (!existingAtStart || wholeWasEdited) ? { whole: (l.wholeCents / 100).toFixed(2) } : {}),
         }
         if (doc) await db.docs.update(doc.id, { values, updatedAt: now })
         else await db.docs.add({ slug: 'medicine', docNo: p!.sku, values, createdAt: now, updatedAt: now, createdBy: input.userId } as unknown as DocRecord)
@@ -779,12 +869,13 @@ export function useInvoiceUpload(onDone?: () => void) {
 
 function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, onClose, onDone }: { inv: ParsedInvoice; file: { name: string; data: string }; orderDocument: boolean; initialForm?: InvoiceReviewForm; onDraftChange: (form: InvoiceReviewForm) => Promise<void>; onClose: () => void; onDone: () => void }) {
   const toast = useToast()
-  const { user } = useSession()
+  const { user, branchId } = useSession()
   const hqPrices = useHqPriceDefaults()
   // undefined until loaded, so lines are matched against the real list.
   const loaded = useLiveQuery(() => db.products.toArray(), [])
   const medDocs = useLiveQuery(() => db.docs.where('slug').equals('medicine').toArray(), [])
   const products = loaded ?? []
+  const byId = useMemo(() => new Map(products.map((p) => [p.id!, p])), [products])
   const suppliers = useLiveQuery(() => db.suppliers.toArray(), [], [] as Supplier[])
   const lastExpense = useLiveQuery(async () => (await db.docs.where('slug').equals('pur-grn-direct-invoice').toArray()).sort((a, b) => b.createdAt - a.createdAt)[0]?.values.expense ?? '', [], '')
   const savedMarkup = useLiveQuery(() => getKv<string>(MARKUP_KEY, ''), [], '')
@@ -795,9 +886,33 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
   const [q, setQ] = useState(initialForm?.q ?? '')
   const [saving, setSaving] = useState(false)
   const [lines, setLines] = useState<ImportLine[] | null>(initialForm?.lines ?? null)
+  const savedDraftHasCatalog = !!initialForm?.lines?.every((line) => line.catalogSearched === true)
+  const [catalogStatus, setCatalogStatus] = useState<'loading' | 'ready' | 'failed'>(savedDraftHasCatalog ? 'ready' : 'loading')
+  const [catalogByKey, setCatalogByKey] = useState<Map<number, BranchMedicineMatch[]>>(new Map())
   const view = useReviewView('invoice-review')
   const markupV = markup ?? savedMarkup
   const expenseV = expense ?? lastExpense
+
+  useEffect(() => {
+    if (savedDraftHasCatalog) return
+    let live = true
+    setCatalogStatus('loading')
+    void api<BranchMedicineMatchResponse>('/admin/match-medicines', {
+      method: 'POST',
+      body: JSON.stringify({ items: inv.lines.map((line, key) => ({ key, code: line.code ?? '', name: line.name })) }),
+      timeoutMs: 30_000,
+    }).then((response) => {
+      if (!live) return
+      setCatalogByKey(new Map(response.results.map((row) => [row.key, row.candidates ?? []])))
+      setCatalogStatus('ready')
+    }).catch(() => {
+      if (!live) return
+      // Keep invoice receiving available offline or for staff without cross-branch rights.
+      setCatalogByKey(new Map())
+      setCatalogStatus('failed')
+    })
+    return () => { live = false }
+  }, [savedDraftHasCatalog, inv])
 
   /** Pack size / sell-by remembered for a medicine from an earlier invoice (Medicine form record). */
   const remembered = (p: Product | undefined) => {
@@ -816,38 +931,122 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
   /** Old per-pack medicine: convert by default only when its price still looks like a pack price. */
   const looksPerPack = (p: Product | undefined, perPack: number, packCostKes: number) => !!p && perPack > 1 && p.price >= 0.6 * Math.round(packCostKes * 100)
 
-  // Match once the medicines (and their pack sizes) have loaded.
-  if (lines === null && loaded && medDocs) {
-    setLines(
-      inv.lines.map((l, i) => {
-        const p = matchProduct(products, l.code, l.name)
-        const hq = matchHqPrice(hqPrices, l.code, l.name)
-        const medicineDoc = medicineDocFor(p, medDocs)
-        const pk = packFor(p, l.name)
-        const conv = pk.from !== 'medicine' && looksPerPack(p, Number(pk.perPack), l.unitPrice)
-        const perUnitFactor = conv && p && Number(pk.perPack) > 1 && Number(pk.perPack) % pk.sellBy === 0 ? Number(pk.perPack) / pk.sellBy : 1
-        const retail = p?.price ? Math.round(p.price / perUnitFactor) : hq?.price
-        const best = p?.minPrice ? Math.round(p.minPrice / perUnitFactor) : hq?.minPrice
-        const localWhole = moneyFieldCents(medicineDoc?.values.whole)
-        const whole = localWhole ? Math.round(localWhole / perUnitFactor) : hq?.whole
+  // Wait for the cross-chemist catalogue lookup before presenting invoice rows.
+  useEffect(() => {
+    if (lines !== null || !loaded || !medDocs || catalogStatus === 'loading') return
+    setLines(inv.lines.map((l, i) => {
+      const candidates = catalogByKey.get(i) ?? []
+      const localExact = matchProduct(products, l.code, l.name)
+      const localCandidate = candidates.find((candidate) => candidate.auto && candidate.branchId === branchId)
+      const p = localExact ?? (localCandidate
+        ? products.find((product) => product.id === localCandidate.id) ?? localProductForMatch(localCandidate, products)
+        : undefined)
+      // Use this chemist's existing medicine first; otherwise HQ is the preferred
+      // starting price, with another chemist as a fallback when HQ has no match.
+      const branchCandidates = candidates.filter((candidate) => candidate.branchId !== branchId)
+      const source = p ? undefined : branchCandidates.find((candidate) => candidate.auto && candidate.isHq)
+        ?? branchCandidates.find((candidate) => candidate.auto)
+      const hq = matchHqPrice(hqPrices, l.code, l.name)
+      const medicineDoc = medicineDocFor(p, medDocs)
+      const invoicePack = packSizeFrom(l.name)
+      const sourcePack = Math.max(1, Math.round(source?.packSize ?? 1))
+      const perPack = p ? packFor(p, l.name).perPack : String(invoicePack > 1 ? invoicePack : sourcePack)
+      const perPackNumber = Number(perPack) || 1
+      const sourceSellBy = Math.max(1, Math.round(source?.sellBy ?? 1))
+      const sellBy = p
+        ? packFor(p, l.name).sellBy
+        : source && perPackNumber % sourceSellBy === 0 ? sourceSellBy : 1
+      const pk = p
+        ? packFor(p, l.name)
+        : source && (invoicePack > 1 || source.packSize)
+          ? { perPack, sellBy, from: 'branch' as const }
+          : { perPack, sellBy: 1, from: invoicePack > 1 ? ('invoice' as const) : ('none' as const) }
+      const conv = pk.from !== 'medicine' && looksPerPack(p, Number(pk.perPack), l.unitPrice)
+      const perUnitFactor = conv && p && Number(pk.perPack) > 1 && Number(pk.perPack) % pk.sellBy === 0 ? Number(pk.perPack) / pk.sellBy : 1
+      const retail = p?.price
+        ? Math.round(p.price / perUnitFactor)
+        : source ? branchUnitPrice(source.price, source.sellBy, pk.sellBy) ?? hq?.price : hq?.price
+      const best = p?.minPrice
+        ? Math.round(p.minPrice / perUnitFactor)
+        : source ? branchUnitPrice(source.minPrice, source.sellBy, pk.sellBy) ?? hq?.minPrice : hq?.minPrice
+      const localWhole = moneyFieldCents(medicineDoc?.values.whole)
+      const whole = localWhole
+        ? Math.round(localWhole / perUnitFactor)
+        : source ? branchUnitPrice(source.wholeCents, source.sellBy, pk.sellBy) ?? hq?.whole : hq?.whole
+      return {
+        key: i,
+        include: true,
+        code: l.code ?? '',
+        name: l.name.toUpperCase(),
+        qty: String(l.qty),
+        cost: orderDocument ? '' : l.unitPrice.toFixed(2),
+        productId: p?.id,
+        catalogMatches: candidates,
+        catalogMatch: source,
+        catalogSearched: catalogStatus === 'ready',
+        price: retail ? (retail / 100).toFixed(2) : '',
+        whole: whole ? (whole / 100).toFixed(2) : '',
+        best: best ? (best / 100).toFixed(2) : '',
+        vat: p?.taxable ?? source?.taxable ?? false,
+        ...pk,
+        convert: conv,
+      }
+    }))
+  }, [lines, loaded, medDocs, catalogStatus, catalogByKey, inv, products, branchId, hqPrices])
+
+  // Older saved drafts predate cross-chemist matching. Add matches to those
+  // drafts without replacing any values the buyer already edited.
+  useEffect(() => {
+    if (!initialForm?.lines || !lines || !loaded || !medDocs || catalogStatus === 'loading') return
+    let changed = false
+    const updated: ImportLine[] = lines.map((line): ImportLine => {
+      if (line.catalogSearched || (catalogStatus === 'failed' && Array.isArray(line.catalogMatches))) return line
+      changed = true
+      const candidates = catalogByKey.get(line.key) ?? []
+      const current = line.productId !== undefined ? byId.get(line.productId) : undefined
+      const own = candidates.find((candidate) => candidate.auto && candidate.branchId === branchId)
+      const local = current ?? (own ? products.find((product) => product.id === own.id) ?? localProductForMatch(own, products) : undefined)
+        ?? matchProduct(products, line.code, line.name)
+      const source = local ? undefined : candidates.filter((candidate) => candidate.branchId !== branchId).find((candidate) => candidate.auto && candidate.isHq)
+        ?? candidates.filter((candidate) => candidate.branchId !== branchId).find((candidate) => candidate.auto)
+      if (local) {
+        const doc = medicineDocFor(local, medDocs)
+        const pk = packFor(local, line.name)
         return {
-          key: i,
-          include: true,
-          code: l.code ?? '',
-          name: l.name.toUpperCase(),
-          qty: String(l.qty),
-          cost: orderDocument ? '' : l.unitPrice.toFixed(2),
-          productId: p?.id,
-          price: retail ? (retail / 100).toFixed(2) : '',
-          whole: whole ? (whole / 100).toFixed(2) : '',
-          best: best ? (best / 100).toFixed(2) : '',
-          vat: p?.taxable ?? false,
-          ...pk,
-          convert: conv,
+          ...line,
+          catalogMatches: candidates,
+          catalogSearched: catalogStatus === 'ready',
+          productId: local.id,
+          ...(!line.priceTouched && !line.price && local.price ? { price: (local.price / 100).toFixed(2) } : {}),
+          ...(!line.wholeTouched && !line.whole && doc?.values.whole ? { whole: doc.values.whole } : {}),
+          ...(!line.bestTouched && !line.best && local.minPrice ? { best: (local.minPrice / 100).toFixed(2) } : {}),
+          perPack: line.from === 'none' ? pk.perPack : line.perPack,
+          sellBy: line.from === 'none' ? pk.sellBy : line.sellBy,
+          from: line.from === 'none' ? pk.from : line.from,
         }
-      }),
-    )
-  }
+      }
+      if (!source) return { ...line, catalogMatches: candidates, catalogSearched: catalogStatus === 'ready' }
+      const invoicePack = packSizeFrom(line.name)
+      const perPack = invoicePack > 1 ? invoicePack : Math.max(1, source.packSize ?? 1)
+      const sellBy = source.sellBy && perPack % source.sellBy === 0 ? source.sellBy : 1
+      const retail = branchUnitPrice(source.price, source.sellBy, sellBy)
+      const whole = branchUnitPrice(source.wholeCents, source.sellBy, sellBy)
+      const best = branchUnitPrice(source.minPrice, source.sellBy, sellBy)
+      return {
+        ...line,
+        catalogMatches: candidates,
+        catalogMatch: source,
+        catalogSearched: catalogStatus === 'ready',
+        ...(!line.priceTouched && !line.price && retail ? { price: (retail / 100).toFixed(2) } : {}),
+        ...(!line.wholeTouched && !line.whole && whole ? { whole: (whole / 100).toFixed(2) } : {}),
+        ...(!line.bestTouched && !line.best && best ? { best: (best / 100).toFixed(2) } : {}),
+        perPack: line.from === 'none' ? String(perPack) : line.perPack,
+        sellBy: line.from === 'none' ? sellBy : line.sellBy,
+        from: line.from === 'none' ? (source.packSize || invoicePack > 1 ? 'branch' as const : 'none' as const) : line.from,
+      }
+    })
+    if (changed) setLines(updated)
+  }, [initialForm?.lines, lines, loaded, medDocs, catalogStatus, catalogByKey, byId, products, branchId])
   useEffect(() => {
     if (!lines) return
     const timer = window.setTimeout(() => {
@@ -856,8 +1055,91 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
     return () => window.clearTimeout(timer)
   }, [vendor, invoiceNo, expense, markup, q, lines]) // eslint-disable-line react-hooks/exhaustive-deps
   const list = lines ?? []
-  const byId = useMemo(() => new Map(products.map((p) => [p.id!, p])), [products])
   const set = (key: number, patch: Partial<ImportLine>) => setLines((ls) => (ls ?? []).map((l) => (l.key === key ? { ...l, ...patch } : l)))
+  const selectMedicineMatch = (key: number, value: string) => {
+    const line = list.find((item) => item.key === key)
+    if (!line) return
+    if (value.startsWith('local:')) {
+      const p = byId.get(Number(value.slice(6)))
+      if (!p) return
+      const pk = packFor(p, line.name)
+      const doc = medicineDocFor(p, medDocs)
+      set(key, {
+        productId: p.id,
+        catalogMatch: undefined,
+        forceNew: false,
+        perPack: pk.perPack,
+        sellBy: pk.sellBy,
+        from: pk.from,
+        price: line.priceTouched ? line.price : p.price ? (p.price / 100).toFixed(2) : '',
+        whole: line.wholeTouched ? line.whole : doc?.values.whole ?? '',
+        best: line.bestTouched ? line.best : p.minPrice ? (p.minPrice / 100).toFixed(2) : '',
+        vat: p.taxable,
+        convert: false,
+      })
+      return
+    }
+    if (value === 'new') {
+      const invoicePack = packSizeFrom(line.name)
+      const hq = matchHqPrice(hqPrices, line.code, line.name)
+      set(key, {
+        productId: undefined,
+        catalogMatch: undefined,
+        forceNew: true,
+        perPack: String(invoicePack),
+        sellBy: 1,
+        from: invoicePack > 1 ? 'invoice' : 'none',
+        price: line.priceTouched ? line.price : hq?.price ? (hq.price / 100).toFixed(2) : '',
+        whole: line.wholeTouched ? line.whole : hq?.whole ? (hq.whole / 100).toFixed(2) : '',
+        best: line.bestTouched ? line.best : hq?.minPrice ? (hq.minPrice / 100).toFixed(2) : '',
+        vat: false,
+        convert: false,
+      })
+      return
+    }
+    const source = line.catalogMatches?.find((match) => branchMatchKey(match) === value)
+    if (!source) return
+    const local = (source.branchId === branchId ? products.find((p) => p.id === source.id) : undefined)
+      ?? localProductForMatch(source, products)
+    if (local) {
+      const pk = packFor(local, line.name)
+      const doc = medicineDocFor(local, medDocs)
+      set(key, {
+        productId: local.id,
+        catalogMatch: undefined,
+        forceNew: false,
+        perPack: pk.perPack,
+        sellBy: pk.sellBy,
+        from: pk.from,
+        price: line.priceTouched ? line.price : local.price ? (local.price / 100).toFixed(2) : '',
+        whole: line.wholeTouched ? line.whole : doc?.values.whole ?? '',
+        best: line.bestTouched ? line.best : local.minPrice ? (local.minPrice / 100).toFixed(2) : '',
+        vat: local.taxable,
+        convert: false,
+      })
+      return
+    }
+    const invoicePack = packSizeFrom(line.name)
+    const perPack = invoicePack > 1 ? invoicePack : Math.max(1, source.packSize ?? 1)
+    const sellBy = source.sellBy && perPack % source.sellBy === 0 ? source.sellBy : 1
+    const hq = matchHqPrice(hqPrices, line.code, line.name)
+    const price = branchUnitPrice(source.price, source.sellBy, sellBy) ?? hq?.price
+    const whole = branchUnitPrice(source.wholeCents, source.sellBy, sellBy) ?? hq?.whole
+    const best = branchUnitPrice(source.minPrice, source.sellBy, sellBy) ?? hq?.minPrice
+    set(key, {
+      productId: undefined,
+      catalogMatch: source,
+      forceNew: false,
+      perPack: String(perPack),
+      sellBy,
+      from: source.packSize || invoicePack > 1 ? 'branch' : 'none',
+      price: line.priceTouched ? line.price : price ? (price / 100).toFixed(2) : '',
+      whole: line.wholeTouched ? line.whole : whole ? (whole / 100).toFixed(2) : '',
+      best: line.bestTouched ? line.best : best ? (best / 100).toFixed(2) : '',
+      vat: source.taxable,
+      convert: false,
+    })
+  }
   /** Stock units, the cost of one unit (cents) and any problem with the pack figures. */
   const unitsOf = (l: ImportLine) => lineUnits(Number(l.qty) || 0, Number(l.perPack), l.sellBy, toCents(l.cost || '0'))
   /** Units in one pack when the medicine's old per-pack stock and prices are converted, else 1. */
@@ -870,6 +1152,11 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
     if (l.price.trim()) return Number(l.price)
     const p = l.productId !== undefined ? byId.get(l.productId) : undefined
     if (p?.price) return Math.round(p.price / factorOf(l)) / 100
+    if (l.priceTouched) return markupV.trim() ? priceFromMarkup(unitsOf(l).unitCost / 100, Number(markupV) || 0) : 0
+    if (l.catalogMatch) {
+      const matched = branchUnitPrice(l.catalogMatch.price, l.catalogMatch.sellBy, l.sellBy)
+      if (matched) return matched / 100
+    }
     const hq = matchHqPrice(hqPrices, l.code, l.name)
     if (!l.priceTouched && hq?.price) return hq.price / 100
     return markupV.trim() ? priceFromMarkup(unitsOf(l).unitCost / 100, Number(markupV) || 0) : 0
@@ -878,6 +1165,11 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
   const currentBest = (l: ImportLine) => {
     const p = l.productId !== undefined ? byId.get(l.productId) : undefined
     if (p?.minPrice) return Math.round(p.minPrice / factorOf(l))
+    if (l.bestTouched && !l.best.trim()) return undefined
+    if (l.catalogMatch) {
+      const matched = branchUnitPrice(l.catalogMatch.minPrice, l.catalogMatch.sellBy, l.sellBy)
+      if (matched) return matched
+    }
     return matchHqPrice(hqPrices, l.code, l.name)?.minPrice
   }
 
@@ -889,6 +1181,17 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
       const p = l.productId !== undefined ? byId.get(l.productId) : undefined
       const medicineDoc = medicineDocFor(p, medDocs)
       const hasLocalWhole = moneyFieldCents(medicineDoc?.values.whole) !== undefined
+      if (l.catalogMatch) {
+        const matchedRetail = branchUnitPrice(l.catalogMatch.price, l.catalogMatch.sellBy, l.sellBy)
+        const matchedWhole = branchUnitPrice(l.catalogMatch.wholeCents, l.catalogMatch.sellBy, l.sellBy)
+        const matchedBest = branchUnitPrice(l.catalogMatch.minPrice, l.catalogMatch.sellBy, l.sellBy)
+        return {
+          ...l,
+          ...(!l.priceTouched && !l.price && !matchedRetail && hq.price > 0 ? { price: (hq.price / 100).toFixed(2) } : {}),
+          ...(!l.wholeTouched && !l.whole && !matchedWhole && hq.whole ? { whole: (hq.whole / 100).toFixed(2) } : {}),
+          ...(!l.bestTouched && !l.best && !matchedBest && hq.minPrice ? { best: (hq.minPrice / 100).toFixed(2) } : {}),
+        }
+      }
       return {
         ...l,
         ...(!l.priceTouched && !p?.price && hq.price > 0 ? { price: (hq.price / 100).toFixed(2) } : {}),
@@ -899,7 +1202,7 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
   }, [hqPrices, byId, medDocs])
   const chosen = list.filter((l) => l.include)
   const linesSum = chosen.reduce((s, l) => s + (Number(l.qty) || 0) * (Number(l.cost) || 0), 0)
-  const newCount = chosen.filter((l) => l.productId === undefined).length
+  const newCount = chosen.filter((l) => l.productId === undefined && !l.catalogMatch).length
   const matchedCount = chosen.length - newCount
   const adds = inv.subtotal !== undefined && Math.abs(inv.linesTotal - inv.subtotal) < 0.05
   const shown = list.filter((l) => !q.trim() || `${l.code} ${l.name}`.toUpperCase().includes(q.trim().toUpperCase()))
@@ -948,10 +1251,16 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
             name: l.name,
             qty: u.units,
             costCents: u.unitCost,
-            priceCents: isNew ? toCents(String(priceOf(l))) : l.price.trim() ? toCents(l.price) : undefined,
-            wholeCents: l.whole.trim() ? toCents(l.whole) : undefined,
-            bestCents: l.best.trim() ? toCents(l.best) : undefined,
+            priceCents: isNew ? toCents(String(priceOf(l))) : l.price.trim() && l.priceTouched ? toCents(l.price) : undefined,
+            wholeCents: l.whole.trim() && (isNew || l.wholeTouched) ? toCents(l.whole) : undefined,
+            bestCents: l.best.trim() && (isNew || l.bestTouched) ? toCents(l.best) : undefined,
+            priceTouched: l.priceTouched,
+            wholeTouched: l.wholeTouched,
+            bestTouched: l.bestTouched,
             productId: l.productId,
+            template: isNew ? l.catalogMatch : undefined,
+            uom: l.catalogMatch?.uom,
+            forceNew: l.forceNew,
             vat: l.vat,
             packs: Number(l.qty) || 0,
             perPack: Number(l.perPack),
@@ -1019,6 +1328,9 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
         <span>
           <b>{list.length}</b> lines read from {inv.pages} page(s){inv.date ? ` · dated ${inv.date}` : ''}
         </span>
+        <span style={{ color: catalogStatus === 'failed' ? '#a65a00' : catalogStatus === 'ready' ? '#2e7d32' : '#555' }}>
+          {catalogStatus === 'loading' ? 'Searching medicines across chemists…' : catalogStatus === 'failed' ? 'Cross-chemist lookup unavailable; local matching is still available.' : 'Cross-chemist medicine matches loaded.'}
+        </span>
         {orderDocument ? (
           <span style={{ color: '#8a5a00', fontWeight: 'bold' }}>Order documents may not include costs. Enter Pack Cost for every line you receive.</span>
         ) : (
@@ -1031,7 +1343,7 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
           </>
         )}
         <span style={{ marginLeft: 'auto' }}>
-          Receiving <b>{chosen.length}</b>: {matchedCount} already in stock, <b style={{ color: newCount ? '#e65100' : undefined }}>{newCount} new</b> · cost {amt(Math.round(linesSum * 100))}
+          Receiving <b>{chosen.length}</b>: {matchedCount} matched across chemists, <b style={{ color: newCount ? '#e65100' : undefined }}>{newCount} unmatched</b> · cost {amt(Math.round(linesSum * 100))}
         </span>
       </div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4, flexWrap: 'wrap' }}>
@@ -1053,6 +1365,7 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
               <th style={th} />
               <th style={th}>Item Code</th>
               <th style={th}>Description (on invoice)</th>
+              <th style={th} title="Select the existing medicine, including a match found at another chemist">Matched medicine / chemist</th>
               <th style={th} title="Packs / boxes on the invoice">Qty</th>
               <th style={th} title="Pieces in one pack">Pcs/Pack</th>
               <th style={th} title="How it is sold: one piece, a pair, … or the whole pack">Sell By</th>
@@ -1077,6 +1390,10 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
               const bestN = l.best.trim() ? Number(l.best) : cb !== undefined ? cb / 100 : undefined
               const f = factorOf(l)
               const dim = l.include ? undefined : '#999'
+              const candidateOptions = (l.catalogMatches ?? []).filter((candidate) =>
+                candidate.branchId !== branchId || products.some((product) => product.id === candidate.id) || !!localProductForMatch(candidate, products),
+              )
+              const matchValue = p ? `local:${p.id}` : l.catalogMatch ? branchMatchKey(l.catalogMatch) : 'new'
               return (
                 <tr key={l.key} style={{ background: l.include ? undefined : '#f3f3f3', color: dim }}>
                   <td style={td}>
@@ -1084,6 +1401,25 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
                   </td>
                   <td style={td}>{l.code}</td>
                   <td style={{ ...td, whiteSpace: 'normal', maxWidth: 220 }}>{l.name}</td>
+                  <td style={{ ...td, whiteSpace: 'normal', minWidth: 210 }}>
+                    <select
+                      className="ma-input"
+                      style={{ width: 205, height: 22, fontSize: 10 }}
+                      value={matchValue}
+                      onChange={(e) => selectMedicineMatch(l.key, e.target.value)}
+                      aria-label={`Match medicine ${l.name}`}
+                      title={l.catalogMatch ? `${l.catalogMatch.matchReason} at ${l.catalogMatch.branchName}; prices will be saved for this chemist` : p ? 'Using this chemist’s saved medicine and prices' : 'Choose a known medicine or leave as a new medicine'}
+                    >
+                      <option value="new">No match — new medicine</option>
+                      {p && <option value={`local:${p.id}`}>{p.name} — this chemist</option>}
+                      {candidateOptions.map((candidate) => (
+                        <option key={branchMatchKey(candidate)} value={branchMatchKey(candidate)}>
+                          {candidate.name} — {candidate.branchCode}{candidate.isHq ? ' (HQ)' : ''}{candidate.price > 0 ? ` · KES ${(candidate.price / 100).toFixed(2)}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                    {l.catalogMatch && <div style={{ color: '#555', fontSize: 9 }}>{l.catalogMatch.branchCode}: {l.catalogMatch.matchReason}; saved locally on receive</div>}
+                  </td>
                   <td style={td}>
                     <input className="ma-input" style={small(40)} value={l.qty} onChange={(e) => set(l.key, { qty: e.target.value })} aria-label={`Qty ${l.name}`} />
                   </td>
@@ -1102,7 +1438,19 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
                     />
                   </td>
                   <td style={td}>
-                    <select className="ma-input" style={{ width: 96, height: 19, fontSize: 11 }} value={l.sellBy} disabled={!(per > 1)} onChange={(e) => set(l.key, { sellBy: Number(e.target.value) })} aria-label={`Sell by ${l.name}`}>
+                    <select className="ma-input" style={{ width: 96, height: 19, fontSize: 11 }} value={l.sellBy} disabled={!(per > 1)} onChange={(e) => {
+                      const sellBy = Number(e.target.value)
+                      const source = l.catalogMatch
+                      const retail = source ? branchUnitPrice(source.price, source.sellBy, sellBy) : undefined
+                      const whole = source ? branchUnitPrice(source.wholeCents, source.sellBy, sellBy) : undefined
+                      const bestPrice = source ? branchUnitPrice(source.minPrice, source.sellBy, sellBy) : undefined
+                      set(l.key, {
+                        sellBy,
+                        ...(retail && !l.priceTouched ? { price: (retail / 100).toFixed(2) } : {}),
+                        ...(whole && !l.wholeTouched ? { whole: (whole / 100).toFixed(2) } : {}),
+                        ...(bestPrice && !l.bestTouched ? { best: (bestPrice / 100).toFixed(2) } : {}),
+                      })
+                    }} aria-label={`Sell by ${l.name}`}>
                       {sellByChoices(per > 1 ? per : 1).map((c) => (
                         <option key={c.value} value={c.value}>
                           {c.label}
@@ -1171,8 +1519,8 @@ function InvoiceReview({ inv, file, orderDocument, initialForm, onDraftChange, o
       </div>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
         <Btn onClick={() => void requestClose()}>◀ Back</Btn>
-        <Btn onClick={() => void receive()} disabled={saving || !loaded || !medDocs || !chosen.length}>
-          {saving ? 'Receiving…' : !loaded || !medDocs ? 'Matching…' : `Receive ${chosen.length} line(s) into stock`}
+        <Btn onClick={() => void receive()} disabled={saving || !loaded || !medDocs || catalogStatus === 'loading' || !chosen.length}>
+          {saving ? 'Receiving…' : !loaded || !medDocs || catalogStatus === 'loading' ? 'Matching medicines…' : `Receive ${chosen.length} line(s) into stock`}
         </Btn>
         <span className="ma-label ma-note" style={{ fontSize: 10 }}>
           Files one Pur/GRN (Direct Invoice) with this PDF attached; stock goes up by each line&apos;s Units and the cost price becomes its Cost of 1.
