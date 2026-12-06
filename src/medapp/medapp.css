@@ -67,11 +67,6 @@
   font-size: 14px;
   line-height: 22px;
   color: #111;
-  text-decoration: none;
-  cursor: pointer;
-}
-a.ma-welcome:hover {
-  color: #0b57d0;
 }
 /* Company name centred at the top of the dashboard. */
 .ma-company {

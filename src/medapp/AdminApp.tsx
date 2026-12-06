@@ -34,6 +34,7 @@ import { chemCode } from '../db/seedData'
 import { useToast } from '../components/ui'
 import { toggleFullscreen } from '../lib/fullscreen'
 import AdminHomePage from './pages/AdminHomePage'
+import AdminProfilePage from './pages/AdminProfilePage'
 import AdminReportListPage from './pages/AdminReportListPage'
 import ChartsPage from './pages/ChartsPage'
 import { ModuleListPage, ModulesEmpty } from './pages/ModulesPage'
@@ -163,13 +164,13 @@ export default function AdminApp() {
       <header className="ma-header">
         <img className="ma-logo" src="/logo.png" alt="SUBGEO" />
         <span className="ma-version">{APP_VERSION}</span>
-        <Link to="/profile" className="ma-welcome" title="My profile — name, photo, password and activity" aria-label="My profile">
+        <div className="ma-welcome" role="link" tabIndex={0} style={{ cursor: 'pointer' }} title="My profile — details and passwords" onClick={() => nav('/my-profile')} onKeyDown={(e) => e.key === 'Enter' && nav('/my-profile')}>
           <UsersIcon />
           <div>
             <div>Welcome</div>
             <div>{user.name.toUpperCase()}</div>
           </div>
-        </Link>
+        </div>
         <div className="ma-brand">
           <div className="ma-company">
             {defaults.companyName}
@@ -205,9 +206,6 @@ export default function AdminApp() {
         </span>
         <div className="ma-header-right">
           <SyncBadge />
-          <button type="button" className="ma-ibtn is-bare" title="My profile" aria-label="My profile" onClick={() => nav('/profile')}>
-            <UsersIcon size={18} />
-          </button>
           <button type="button" className="ma-ibtn is-bare" title="Messages" onClick={() => nav('/messages')}>
             <HeaderToolGlyph k="envelope" />
           </button>
@@ -280,6 +278,7 @@ export default function AdminApp() {
               <Route path="/notifications" element={<Legacy><NotificationsPage /></Legacy>} />
               <Route path="/messages" element={<Legacy><MessagesPage /></Legacy>} />
               <Route path="/profile" element={<Legacy><ProfilePage /></Legacy>} />
+              <Route path="/my-profile" element={<AdminProfilePage />} />
               <Route path="/staff" element={<Legacy><StaffPage /></Legacy>} />
               <Route path="/logs" element={<Legacy><LogsPage /></Legacy>} />
               <Route path="/settings" element={<Legacy><SettingsPage /></Legacy>} />

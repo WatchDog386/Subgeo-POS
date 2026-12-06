@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { db } from '../../db/db'
 import { logActivity } from '../../db/logs'
 import { saveStaff } from '../../db/staff'
 import { HQ_NUMBER, chemCode, cleanChemistName } from '../../db/seedData'
-import { hasAdminRights } from '../../db/syncSchema'
-import { api, getSyncState, syncNow, useSyncState } from '../../db/sync'
-import { hashPassword } from '../../lib/sha256'
+import { api, syncNow, useSyncState } from '../../db/sync'
 import type { Branch, Product, Supplier, User } from '../../db/types'
 import { useSession } from '../../session'
 import { useToast } from '../../components/ui'
@@ -81,35 +79,6 @@ export default function ChemistsPage() {
     const t = setInterval(() => void load(), 30_000)
     return () => clearInterval(t)
   }, [load])
-
-  // Repair chemists created before branch logins were automatic: any open
-  // chemist the server reports with no active cashier gets its own default
-  // "subgeo / 000n" login, so every branch can always be signed in to.
-  const repaired = useRef(new Set<number>())
-  useEffect(() => {
-    if (!user || !hasAdminRights(user.role) || !stats) return
-    const todo = stats.filter((b) => b.active && b.staff.length === 0 && !repaired.current.has(b.id))
-    if (!todo.length) return
-    void (async () => {
-      const created: string[] = []
-      for (const b of todo) {
-        repaired.current.add(b.id)
-        if ((await db.users.where('branchId').equals(b.id).count()) > 0) continue
-        const password = b.number === HQ_NUMBER ? '0000' : String(b.number).padStart(4, '0')
-        try {
-          await saveStaff({ name: chemCode(b.number), username: 'subgeo', password, role: 'cashier', branchId: b.id, active: true }, user)
-          created.push(`${chemCode(b.number)} → subgeo / ${password}`)
-        } catch {
-          // A name/password clash: leave it for the admin in User Management.
-        }
-      }
-      if (created.length) {
-        toast(`Cashier login created: ${created.join(' · ')}`)
-        await logActivity('settings', 'Created missing branch cashier logins', { detail: created.join(' · '), userId: user.id, userName: user.name })
-        void syncNow().then(() => void load())
-      }
-    })()
-  }, [user, stats, toast, load])
 
   // Figures for chemists the server hasn't reported yet (e.g. just created here).
   const rows: BranchStats[] = useMemo(
@@ -323,8 +292,6 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
       const cleanName = cleanChemistName(name.toUpperCase())
       if (!cleanName) throw new Error('Enter the chemist name')
       if (branches.some((b) => b.number === n && b.id !== editId)) throw new Error(`Chemist No. ${n} (${chemCode(n)}) already exists`)
-      let createdBranchId: number | undefined
-      let createdPassword: string | undefined
       if (editId !== undefined) {
         const cur = branches.find((b) => b.id === editId)!
         if (cur.active && !active) {
@@ -339,8 +306,6 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
         if (typeof addedBranchId !== 'number') throw new Error('The chemist was not created; try again')
         const branchId = addedBranchId as number
         const defaultPassword = String(n).padStart(4, '0')
-        createdBranchId = branchId
-        createdPassword = defaultPassword
         try {
           await saveStaff({ name: chemCode(n), username: 'subgeo', password: defaultPassword, role: 'cashier', branchId, active }, actor)
         } catch (error) {
@@ -350,29 +315,10 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
           throw error
         }
         await logActivity('settings', `Chemist ${chemCode(n)} created`, { detail: cleanName, userId, userName })
+        toast(`${chemCode(n)} created. Cashier login: subgeo / ${defaultPassword}. Change it in Staff & branch access when needed.`)
       }
       reset()
-      await syncNow()
-      if (createdBranchId !== undefined && createdPassword) {
-        const syncState = getSyncState()
-        const branchRow = (await db.branches.get(createdBranchId)) as (Branch & { _dirty?: number }) | undefined
-        const branchCashiers = await db.users.where('branchId').equals(createdBranchId).toArray()
-        const cashier = branchCashiers.find((u) => u.username === 'subgeo') as (User & { _dirty?: number }) | undefined
-        const loginReady =
-          !!branchRow &&
-          branchRow._dirty !== 1 &&
-          cashier?._dirty !== 1 &&
-          !!cashier?.active &&
-          hashPassword(cashier.salt, createdPassword) === cashier.passHash
-        if (loginReady) {
-          toast(`${chemCode(n)} created. Server-confirmed cashier login: subgeo / ${createdPassword}. Change it in Profile → Staff & branch access when needed.`)
-        } else {
-          const reason = syncState.error ? ` ${syncState.error}` : ''
-          toast(`${chemCode(n)} is saved on this till, but its cashier login is not confirmed on the server yet. Check Sync before signing in elsewhere.${reason}`, 'error')
-        }
-      } else {
-        toast(`${chemCode(n)} saved`)
-      }
+      void syncNow()
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), 'error')
     }
