@@ -1461,7 +1461,7 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
             <table style={{ borderCollapse: 'separate', borderSpacing: '6px 4px' }}>
               <thead>
                 <tr>
-                  {[['S NO', 30], ['Medicine Name', W.name + 26], ['Type', W.form], ['Qty', W.qty], ['Cost Rate', W.cost], ['Total Cost', W.tcost], ['Selling Price', W.price], ['Best Price', W.price], ['Amount', W.amt], ['Batch No', W.batch], ['Exp Dt', W.exp], ['', 20]].map(([h, w]) => (
+                  {[['S NO', 30], ['Medicine Name', W.name + 26], ['Type', W.form], ['Qty', W.qty], ['Cost Rate', W.cost], ['Total Cost', W.tcost], ['Selling Price', W.price], ['Best Price', W.price], ['Sell At', W.price], ['Amount', W.amt], ['Batch No', W.batch], ['Exp Dt', W.exp], ['', 20]].map(([h, w]) => (
                     <th key={String(h) || 'x'} style={{ ...head, width: w as number }}>
                       {h}
                     </th>
@@ -1493,6 +1493,8 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                       <td><Cell value={l.qty} onChange={(v) => setLine(l.key, { qty: v })} width={W.qty} right label="Qty" placeholder={l.max !== undefined ? `max ${l.max}` : undefined} /></td>
                       <td><Cell value={l.cost} onChange={(v) => setLine(l.key, { cost: v })} width={W.cost} right readOnly={readOnlyPrice} label="Cost Rate" /></td>
                       <td><Cell value={c2(c.totalCost)} width={W.tcost} right readOnly label="Total Cost" /></td>
+                      <td><Cell value={c2(prod?.price ?? c.price)} width={W.price} right readOnly label="Selling Price" title="The medicine's Retail Sale Price (its normal price)" /></td>
+                      <td><BestCell product={prod} width={W.price} /></td>
                       <td>
                         <Cell
                           value={l.price}
@@ -1500,23 +1502,10 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                           width={W.price}
                           right
                           readOnly={readOnlyPrice}
-                          label="Selling Price"
-                          title={range ? `Selling Price: type any amount from the Best Price to the Retail Sale Price (${range}), e.g. a price in between` : 'Selling Price: the amount to charge'}
-                          style={!readOnlyPrice ? { background: '#eaf4ff' } : undefined}
-                        />
-                      </td>
-                      <td>
-                        <BestCell
-                          product={prod}
-                          width={W.price}
-                          onUse={
-                            readOnlyPrice
-                              ? undefined
-                              : (b) => {
-                                  setLine(l.key, { price: c2(b), disc: '0.00' })
-                                  toast(`Selling Price set to Best Price ${c2(b)} — type a higher amount in the blue Selling Price box to charge more (up to ${c2(prod?.price ?? b)})`)
-                                }
-                          }
+                          placeholder="amount"
+                          label="Sell At"
+                          title={range ? `Sell At: key the amount you are selling this medicine for — from the Best Price to the Selling Price (${range})` : 'Sell At: key the amount you are selling this medicine for'}
+                          style={!readOnlyPrice ? { background: '#eaf4ff', borderColor: '#3a7bd5' } : undefined}
                         />
                       </td>
                       <td><Cell value={c2(c.amount)} width={W.amt} right readOnly label="Amount" /></td>
@@ -1530,7 +1519,7 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
                 })}
                 <tr>
                   <td style={{ fontSize: 11 }}>SUM</td>
-                  <td colSpan={7} />
+                  <td colSpan={8} />
                   <td>
                     <Cell value={c2(gross)} width={W.amt} right readOnly label="SUM" />
                   </td>
@@ -1539,7 +1528,7 @@ export function OtcEntry({ mode, fromSale, onClose }: { mode: OtcMode; fromSale?
             </table>
             {!isReturn && (
               <div className="ma-label" style={{ margin: '4px 0 0 36px', fontSize: 10 }}>
-                Selling Price (blue box): type any amount from the yellow Best Price up to the Retail Sale Price — e.g. 380.00 between 350.00 and 400.00. Amount and SUM use the price you type.
+                Sell At (blue box): key the amount you are selling this medicine for. It must be from the yellow Best Price up to the Selling Price — e.g. 380.00 between 350.00 and 400.00. Below or above is rejected when you Save. Amount and SUM use the amount you key.
               </div>
             )}
             </>
