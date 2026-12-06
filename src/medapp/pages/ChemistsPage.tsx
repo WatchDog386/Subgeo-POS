@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { db } from '../../db/db'
 import { logActivity } from '../../db/logs'
 import { saveStaff } from '../../db/staff'
-import { HQ_NUMBER, chemCode, cleanChemistName } from '../../db/seedData'
+import { HQ_NUMBER, chemCode, chemCodeProblem, cleanChemistName, defaultChemCode, normChemCode } from '../../db/seedData'
 import { api, syncNow, useSyncState } from '../../db/sync'
 import type { Branch, Product, Supplier, User } from '../../db/types'
 import { useSession } from '../../session'
@@ -258,6 +258,8 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
   const nextNo = Math.max(0, ...branches.filter((b) => b.number !== HQ_NUMBER).map((b) => b.number)) + 1
   const [editId, setEditId] = useState<number>()
   const [no, setNo] = useState(String(nextNo))
+  /** The admin's own code for the chemist; blank = the default SUBGEO<number> / HQ. */
+  const [code, setCode] = useState('')
   const [name, setName] = useState('')
   const [location, setLocation] = useState('')
   const [phone, setPhone] = useState('')
@@ -266,6 +268,7 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
   const reset = () => {
     setEditId(undefined)
     setNo(String(Math.max(0, ...branches.filter((b) => b.number !== HQ_NUMBER).map((b) => b.number)) + 1))
+    setCode('')
     setName('')
     setLocation('')
     setPhone('')
@@ -279,6 +282,7 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
     if (!selected) return toast('Click a chemist in the list first', 'error')
     setEditId(selected.id)
     setNo(String(selected.number))
+    setCode(selected.code ?? '')
     setName(cleanChemistName(selected.name))
     setLocation(selected.location ?? '')
     setPhone(selected.phone ?? '')
@@ -292,30 +296,35 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
       const cleanName = cleanChemistName(name.toUpperCase())
       if (!cleanName) throw new Error('Enter the chemist name')
       if (branches.some((b) => b.number === n && b.id !== editId)) throw new Error(`Chemist No. ${n} (${chemCode(n)}) already exists`)
+      const codeErr = chemCodeProblem(code, n, branches.filter((b) => b.id !== editId))
+      if (codeErr) throw new Error(codeErr)
+      const newCode = normChemCode(code)
+      const label = newCode || defaultChemCode(n)
       if (editId !== undefined) {
         const cur = branches.find((b) => b.id === editId)!
         if (cur.active && !active) {
           const staff = await db.users.where('branchId').equals(editId).filter((u) => u.active).count()
           if (staff && !confirm(`Close ${chemCode(cur.number)}? Its ${staff} active cashier(s) will not be able to sign in.`)) return
         }
-        await db.branches.update(editId, { number: n, name: cleanName, location: location.trim(), phone: phone.trim(), active })
-        await logActivity('settings', `Chemist ${chemCode(n)} updated`, { detail: `${cleanName}${active ? '' : ' · closed'}`, userId, userName })
-        toast(`${chemCode(n)} saved`)
+        const before = chemCode(cur.number)
+        await db.branches.update(editId, { number: n, code: newCode, name: cleanName, location: location.trim(), phone: phone.trim(), active })
+        await logActivity('settings', `Chemist ${label} updated`, { detail: `${before !== label ? `code ${before} → ${label} · ` : ''}${cleanName}${active ? '' : ' · closed'}`, userId, userName })
+        toast(`${label} saved`)
       } else {
-        const addedBranchId = await db.branches.add({ number: n, name: cleanName, location: location.trim(), phone: phone.trim(), active, createdAt: Date.now() })
+        const addedBranchId = await db.branches.add({ number: n, code: newCode, name: cleanName, location: location.trim(), phone: phone.trim(), active, createdAt: Date.now() })
         if (typeof addedBranchId !== 'number') throw new Error('The chemist was not created; try again')
         const branchId = addedBranchId as number
         const defaultPassword = String(n).padStart(4, '0')
         try {
-          await saveStaff({ name: chemCode(n), username: 'subgeo', password: defaultPassword, role: 'cashier', branchId, active }, actor)
+          await saveStaff({ name: label, username: 'subgeo', password: defaultPassword, role: 'cashier', branchId, active }, actor)
         } catch (error) {
           const linkedUsers = await db.users.where('branchId').equals(branchId).toArray()
           await db.users.bulkDelete(linkedUsers.flatMap((u) => (u.id === undefined ? [] : [u.id])))
           await db.branches.delete(branchId)
           throw error
         }
-        await logActivity('settings', `Chemist ${chemCode(n)} created`, { detail: cleanName, userId, userName })
-        toast(`${chemCode(n)} created. Cashier login: subgeo / ${defaultPassword}. Change it in Staff & branch access when needed.`)
+        await logActivity('settings', `Chemist ${label} created`, { detail: cleanName, userId, userName })
+        toast(`${label} created. Cashier login: subgeo / ${defaultPassword}. Change it in Staff & branch access when needed.`)
       }
       reset()
       void syncNow()
@@ -325,7 +334,7 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
   }
 
   return (
-    <Box title={editId !== undefined ? `Edit ${chemCode(Number(no))}` : 'Create a new chemist'} width={470}>
+    <Box title={editId !== undefined ? `Edit ${normChemCode(code) || defaultChemCode(Number(no) || undefined)}` : 'Create a new chemist'} width={470}>
       <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
         <Btn onClick={reset}>New Chemist</Btn>
         <Btn onClick={edit}>Edit Selected</Btn>
@@ -334,6 +343,29 @@ function ChemistForm({ branches, selected, userName, userId, actor }: { branches
         <span className="ma-label ma-bold-label">Chemist No.</span>
         <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <Input value={no} onChange={(v) => setNo(v.replace(/\D/g, ''))} width={60} />
+        </span>
+        <span className="ma-label ma-bold-label" title="What the chemist is called on screens, reports and receipts">
+          Chemist Code
+        </span>
+        <span style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <input
+            className="ma-input"
+            style={{ width: 150, fontWeight: 'bold', color: '#c00' }}
+            value={code}
+            maxLength={24}
+            placeholder={defaultChemCode(Number(no) || undefined) || 'default'}
+            aria-label="Chemist Code"
+            onChange={(e) => setCode(e.target.value.toUpperCase())}
+          />
+          {code.trim() && (
+            <Btn onClick={() => setCode('')} title={`Go back to ${defaultChemCode(Number(no) || undefined)}`}>
+              Use default
+            </Btn>
+          )}
+          <span className="ma-label" style={{ fontSize: 10, flexBasis: '100%', color: chemCodeProblem(code, Number(no), branches.filter((b) => b.id !== editId)) ? '#c62828' : '#555' }}>
+            {chemCodeProblem(code, Number(no), branches.filter((b) => b.id !== editId)) ??
+              (code.trim() ? `Shown as ${normChemCode(code)} everywhere` : `Blank = ${defaultChemCode(Number(no) || undefined) || 'SUBGEO + number'}; or type a name, e.g. KAYOLE`)}
+          </span>
         </span>
         <span className="ma-label ma-bold-label">Name</span>
         <Input value={name} onChange={setName} width={228} placeholder="e.g. SCL KAYOLE" />
