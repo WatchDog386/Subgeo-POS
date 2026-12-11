@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { AlertTriangle, ArrowDownRight, ArrowUpRight, Clock3, Pencil, Plus, RotateCcw, Search, Trash2 } from 'lucide-react'
+import { AlertTriangle, ArrowDownRight, ArrowUpRight, Clock3, Pencil, Plus, RotateCcw, Trash2 } from 'lucide-react'
 import { db } from '../db/db'
 import { correctSale, refundSale, type SaleCorrectionLine } from '../db/sales'
 import { useSettings } from '../db/settings'
@@ -8,11 +8,21 @@ import type { PaymentMethod, Product, Sale, SaleLine } from '../db/types'
 import { computeTotals } from '../lib/cart'
 import { money } from '../lib/money'
 import { useSession } from '../session'
-import { Badge, Empty, ListPanel, Modal, PageHeader, errorText, useToast } from '../components/ui'
+import { errorText, useToast } from '../components/ui'
+import { Btn, Check, Dialog, Grid, Input, Rows, SearchBar, Select, type Col } from '../medapp/ui'
 
 const DATE_RANGES = { today: 'Today', week: 'Last 7 days', month: 'Last 30 days', all: 'All time', custom: 'Custom dates' } as const
 type DateRange = keyof typeof DATE_RANGES
 type DraftLine = SaleCorrectionLine
+const SALE_COLS: Col[] = [
+  { key: 'receipt', label: 'Receipt', width: 115 },
+  { key: 'date', label: 'Date / Time', width: 145 },
+  { key: 'cashier', label: 'Cashier', width: 120 },
+  { key: 'customer', label: 'Customer', width: 145 },
+  { key: 'items', label: 'Items', width: 365 },
+  { key: 'status', label: 'Status', width: 115 },
+  { key: 'total', label: 'Total', width: 115, align: 'right' },
+]
 
 function dayStart(date: string): number | undefined {
   if (!date) return undefined
@@ -34,7 +44,6 @@ function startForRange(range: Exclude<DateRange, 'custom'>): number {
   return 0
 }
 
-const STATUS_TONE = { completed: 'green', refunded: 'red', partially_refunded: 'amber', voided: 'slate' } as const
 const METHODS: { value: PaymentMethod; label: string }[] = [
   { value: 'cash', label: 'Cash' },
   { value: 'mpesa', label: 'M-Pesa' },
@@ -57,6 +66,7 @@ export default function SalesCorrectionsPage() {
   const [toDate, setToDate] = useState('')
   const [staffId, setStaffId] = useState('all')
   const [search, setSearch] = useState('')
+  const [selectedId, setSelectedId] = useState<string | number>()
   const [editing, setEditing] = useState<Sale | null>(null)
   const [refunding, setRefunding] = useState<Sale | null>(null)
   const [saving, setSaving] = useState(false)
@@ -81,6 +91,24 @@ export default function SalesCorrectionsPage() {
     )
   }).sort((a, b) => b.createdAt - a.createdAt)
   const netTotal = rows.reduce((sum, sale) => sum + sale.total, 0)
+  const selected = rows.find((sale) => (sale.id ?? sale.receiptNo) === selectedId)
+  const staffOptions = [
+    { value: 'all', label: 'All staff' },
+    ...users.filter((u) => originalSales.some((sale) => sale.userId === u.id)).sort((a, b) => a.name.localeCompare(b.name)).map((u) => ({ value: String(u.id), label: u.name })),
+  ]
+  const dateOptions = Object.entries(DATE_RANGES).map(([value, label]) => ({ value, label }))
+  const gridRows = rows.map((sale) => ({
+    id: sale.id ?? sale.receiptNo,
+    cells: {
+      receipt: <span>{sale.receiptNo}{(sale.corrections?.length ?? 0) > 0 && <b style={{ color: '#936b00', marginLeft: 5 }}>[EDITED]</b>}</span>,
+      date: new Date(sale.createdAt).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' }),
+      cashier: staffNames[sale.userId] ?? 'Unknown staff',
+      customer: customerNames[sale.customerId ?? -1] ?? 'Walk-in',
+      items: sale.lines.map((line) => `${line.qty} × ${line.name}`).join(', '),
+      status: <span style={{ color: sale.status === 'refunded' ? '#b22222' : sale.status === 'partially_refunded' ? '#9a7200' : '#222', fontWeight: 600 }}>{sale.status.replaceAll('_', ' ').toUpperCase()}</span>,
+      total: money(sale.total, settings.currency),
+    },
+  }))
 
   const saveCorrection = async (sale: Sale, lines: DraftLine[], discount: number, restockReductions: boolean, method: PaymentMethod, reason: string) => {
     if (!user?.id || saving) return
@@ -112,64 +140,50 @@ export default function SalesCorrectionsPage() {
   }
 
   return (
-    <div className="p-4 lg:p-6">
-      <PageHeader
-        title="Sales corrections"
-        subtitle={`${rows.length} receipts · net ${money(netTotal, settings.currency)} · filter by cashier, date, customer or item`}
-      />
+    <div className="ma-panel-inner" style={{ paddingTop: 10 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 18, height: 30, marginLeft: 10 }}>
+        <span className="ma-title">Sales Corrections</span>
+        <span className="ma-label">{rows.length} receipts · net {money(netTotal, settings.currency)}</span>
+      </div>
 
-      <ListPanel
-        title="Receipt register"
-        toolbar={
-          <>
-            <label className="relative min-w-[210px] flex-1 sm:max-w-xs">
-              <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input className="input border-0 bg-white pl-9 text-sm shadow-none" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Receipt, cashier, customer, item…" />
-            </label>
-            <select className="input w-auto min-w-[155px] border-0 bg-white text-sm shadow-none" value={staffId} onChange={(e) => setStaffId(e.target.value)} aria-label="Filter sales by cashier">
-              <option value="all">All staff</option>
-              {users.filter((u) => originalSales.some((sale) => sale.userId === u.id)).sort((a, b) => a.name.localeCompare(b.name)).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
-            </select>
-            <select className="input w-auto min-w-[140px] border-0 bg-white text-sm shadow-none" value={range} onChange={(e) => setRange(e.target.value as DateRange)} aria-label="Filter sales by date">
-              {Object.entries(DATE_RANGES).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-            </select>
-            {range === 'custom' && (
-              <div className="flex gap-2">
-                <input className="input w-auto min-w-[135px] border-0 bg-white text-sm shadow-none" type="date" aria-label="Start date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} />
-                <input className="input w-auto min-w-[135px] border-0 bg-white text-sm shadow-none" type="date" aria-label="End date" value={toDate} onChange={(e) => setToDate(e.target.value)} />
-              </div>
-            )}
-          </>
-        }
-        footer={<><span>Showing <strong>{rows.length}</strong> of {originalSales.length} sales</span><span className="text-xs text-slate-500">Refund receipts stay linked to their original sale</span></>}
-      >
-        <table className="w-full min-w-[980px]">
-          <thead className="table-head">
-            <tr><th>Receipt</th><th>Date & time</th><th>Cashier</th><th>Customer</th><th>Items</th><th>Status</th><th className="text-right">Total</th><th className="text-right">Actions</th></tr>
-          </thead>
-          <tbody>
-            {rows.map((sale) => {
-              const canEdit = sale.status !== 'refunded' && sale.status !== 'voided'
-              return <tr key={sale.id} className="table-row">
-                <td className="font-mono font-semibold">{sale.receiptNo}{(sale.corrections?.length ?? 0) > 0 && <span className="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-sans font-bold text-amber-800">EDITED</span>}</td>
-                <td>{new Date(sale.createdAt).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' })}</td>
-                <td className="font-medium">{staffNames[sale.userId] ?? 'Unknown staff'}</td>
-                <td>{customerNames[sale.customerId ?? -1] ?? <span className="text-slate-400">Walk-in</span>}</td>
-                <td className="max-w-[260px] truncate">{sale.lines.map((line) => `${line.qty} × ${line.name}`).join(', ')}</td>
-                <td><Badge tone={STATUS_TONE[sale.status]}>{sale.status.replace('_', ' ')}</Badge></td>
-                <td className={`text-right font-semibold tabular-nums ${sale.total < 0 ? 'text-red-600' : ''}`}>{money(sale.total, settings.currency)}</td>
-                <td className="text-right">
-                  <div className="inline-flex gap-1.5">
-                    <button className="btn-ghost h-8 px-2.5 text-xs" disabled={!canEdit} onClick={() => setEditing(sale)} title={canEdit ? 'Edit receipt items and settlement' : 'This sale cannot be edited'}><Pencil size={14} /> Edit</button>
-                    <button className="btn-danger h-8 px-2.5 text-xs" disabled={!canEdit || sale.lines.every((line) => line.qty <= (line.refundedQty ?? 0))} onClick={() => setRefunding(sale)} title="Create a full refund receipt"><Trash2 size={14} /> Void</button>
-                  </div>
-                </td>
-              </tr>
-            })}
-          </tbody>
-        </table>
-        {rows.length === 0 && <Empty>No sales match these filters.</Empty>}
-      </ListPanel>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginTop: 8, flexWrap: 'wrap' }}>
+        <SearchBar value={search} onChange={setSearch} width={285} />
+        <Select value={staffId} onChange={setStaffId} options={staffOptions} width={155} />
+        <Select value={range} onChange={(value) => setRange(value as DateRange)} options={dateOptions} width={132} />
+        {range === 'custom' && <>
+          <span className="ma-label">From</span>
+          <input className="ma-input" type="date" aria-label="Start date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} style={{ width: 140 }} />
+          <span className="ma-label">To</span>
+          <input className="ma-input" type="date" aria-label="End date" value={toDate} onChange={(e) => setToDate(e.target.value)} style={{ width: 140 }} />
+        </>}
+        <span style={{ borderLeft: '1px solid #c3c3c3', height: 20 }} />
+        <Btn onClick={() => selected && setEditing(selected)} disabled={!selected || selected.status === 'refunded' || selected.status === 'voided'} title="Select a receipt to edit its items and settlement">
+          <Pencil size={13} /> Edit sale
+        </Btn>
+        <Btn onClick={() => selected && setRefunding(selected)} disabled={!selected || selected.status === 'refunded' || selected.status === 'voided' || selected.lines.every((line) => line.qty <= (line.refundedQty ?? 0))} title="Create a linked full refund receipt">
+          <Trash2 size={13} /> Void / refund
+        </Btn>
+        <span style={{ marginLeft: 'auto' }}><Rows n={rows.length} /></span>
+      </div>
+
+      <div style={{ marginTop: 5 }}>
+        <Grid
+          cols={SALE_COLS}
+          rows={gridRows}
+          height={550}
+          selected={selectedId}
+          onSelect={setSelectedId}
+          onOpen={(id) => {
+            const sale = rows.find((item) => (item.id ?? item.receiptNo) === id)
+            if (sale) setEditing(sale)
+          }}
+        />
+        {rows.length === 0 && <div className="ma-label" style={{ padding: '20px 8px', textAlign: 'center' }}>No sales match these filters.</div>}
+      </div>
+      <div className="ma-label" style={{ display: 'flex', justifyContent: 'space-between', marginTop: 7 }}>
+        <span>Showing {rows.length} of {originalSales.length} receipts · double-click a row to edit</span>
+        <span>Refund receipts remain linked to the original</span>
+      </div>
 
       {editing && <SaleEditor
         key={editing.id}
@@ -225,77 +239,85 @@ function SaleEditor({ sale, products, userName, saving, onClose, onSave }: {
     onSave(lines.filter((entry) => entry.line.qty > 0), discount, restock, method, reason)
   }
 
-  return <Modal
-    title={`Edit sale ${sale.receiptNo}`}
+  return <Dialog
+    title={`Edit Sale — ${sale.receiptNo}`}
     onClose={onClose}
-    wide
-    footer={<><button className="btn-ghost" onClick={onClose} disabled={saving}>Cancel</button><button className="btn-primary" onClick={submit} disabled={saving || !reason.trim() || lines.every((entry) => entry.line.qty <= 0)}>{saving ? 'Saving…' : 'Save correction'}</button></>}
+    width={980}
+    sizable="sales-correction-editor"
+    footer={<><Btn onClick={submit} disabled={saving || !reason.trim() || lines.every((entry) => entry.line.qty <= 0)}>{saving ? 'Saving…' : 'Save correction'}</Btn><Btn onClick={onClose} disabled={saving}>Cancel</Btn></>}
   >
-    <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
-      <div className="flex items-center gap-2 font-semibold"><AlertTriangle size={15} /> Receipt changes are permanent and recorded in the audit log.</div>
-      <div className="mt-1 text-amber-900/80">Stock changes follow quantity differences. Any price difference is recorded as a payment or customer-account adjustment.</div>
+    <div className="ma-box" style={{ padding: 7, marginBottom: 8 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 'bold', fontSize: 11 }}><AlertTriangle size={14} color="#a22" /> Changes are saved in the audit history. Quantity changes adjust stock; price differences are recorded against a tender or customer account.</div>
     </div>
 
-    {(sale.corrections?.length ?? 0) > 0 && <details className="mb-4 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
-      <summary className="flex cursor-pointer list-none items-center gap-2 font-semibold text-slate-700"><Clock3 size={14} /> Correction history ({sale.corrections!.length})</summary>
-      <div className="mt-2 space-y-2">
-        {[...sale.corrections!].reverse().map((correction, i) => <div key={`${correction.at}-${i}`} className="border-t border-slate-200 pt-2">
-          <div className="flex flex-wrap justify-between gap-2"><b>{correction.userName ?? userName} · {new Date(correction.at).toLocaleString('en-KE')}</b><span>{money(correction.previousTotal, settings.currency)} → {money(correction.correctedTotal, settings.currency)} {correction.amountDelta ? `(${correction.amountDelta > 0 ? '+' : ''}${money(correction.amountDelta, settings.currency)})` : ''}</span></div>
-          <div className="mt-0.5 text-slate-600">{correction.reason}</div>
+    {(sale.corrections?.length ?? 0) > 0 && <details className="ma-box" style={{ padding: 7, marginBottom: 8 }}>
+      <summary style={{ cursor: 'pointer', fontSize: 11, fontWeight: 'bold' }}><Clock3 size={13} style={{ verticalAlign: 'middle', marginRight: 5 }} />Correction history ({sale.corrections!.length})</summary>
+      <div style={{ maxHeight: 110, overflow: 'auto', marginTop: 6 }}>
+        {[...sale.corrections!].reverse().map((correction, i) => <div key={`${correction.at}-${i}`} style={{ borderTop: '1px solid #c8c8c8', padding: '5px 2px', fontSize: 11 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}><b>{correction.userName ?? userName} · {new Date(correction.at).toLocaleString('en-KE')}</b><span>{money(correction.previousTotal, settings.currency)} → {money(correction.correctedTotal, settings.currency)}</span></div>
+          <div style={{ color: '#555' }}>{correction.reason}</div>
         </div>)}
       </div>
     </details>}
 
-    <div className="mb-3 flex flex-wrap items-end justify-between gap-2">
-      <div><div className="text-sm font-semibold text-slate-800">Receipt items</div><div className="text-xs text-slate-500">Set quantity to zero or remove a line to delete it from this receipt.</div></div>
-      <div className="flex gap-2">
-        <select className="input h-9 min-w-[210px] text-sm" value={productId} onChange={(e) => setProductId(e.target.value)} aria-label="Add a stocked product">
-          <option value="">Add product from inventory…</option>
-          {availableProducts.map((product) => <option key={product.id} value={product.id}>{product.name} · {money(product.price, settings.currency)}{product.trackStock ? ` · stock ${product.stock}` : ''}</option>)}
-        </select>
-        <button type="button" className="btn-ghost h-9 px-3" onClick={addProduct} disabled={!productId}><Plus size={15} /> Add</button>
-      </div>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+      <span className="ma-bold-label">Receipt items</span>
+      <Select value={productId} onChange={setProductId} width={360} options={[
+        { value: '', label: 'Add product from inventory…' },
+        ...availableProducts.map((product) => ({ value: String(product.id), label: `${product.name} · ${money(product.price, settings.currency)}${product.trackStock ? ` · stock ${product.stock}` : ''}` })),
+      ]} />
+      <Btn onClick={addProduct} disabled={!productId}><Plus size={13} /> Add product</Btn>
+      <span className="ma-label">Set quantity to zero or remove a line to remove it from this receipt.</span>
     </div>
-    <div className="max-h-[44vh] overflow-auto rounded-lg border border-slate-200">
-      <table className="w-full min-w-[720px]">
-        <thead className="table-head sticky top-0"><tr><th>Item name</th><th className="w-24">Quantity</th><th className="w-32">Unit price</th><th className="w-32">Line discount</th><th className="text-right">Line total</th><th className="w-12"></th></tr></thead>
-        <tbody>
-          {lines.map(({ line }, index) => <tr key={`${lines[index].sourceIndex ?? 'new'}-${index}`} className="table-row">
-            <td><div className="flex items-center gap-2"><input className="input min-w-[180px]" value={line.name} onChange={(e) => patchLine(index, { name: e.target.value })} aria-label="Item name" />{line.refundedQty ? <span className="shrink-0 text-[10px] text-amber-700">{line.refundedQty} returned</span> : null}</div></td>
-            <td><input className="input w-20" type="number" min={line.refundedQty ?? 0} step="any" value={line.qty} onChange={(e) => patchLine(index, { qty: Number(e.target.value) })} aria-label={`Quantity for ${line.name}`} /></td>
-            <td><MoneyInput value={line.unitPrice} currency={settings.currency} onChange={(value) => patchLine(index, { unitPrice: value })} /></td>
-            <td><MoneyInput value={line.discount} currency={settings.currency} onChange={(value) => patchLine(index, { discount: value })} /></td>
-            <td className="text-right font-semibold tabular-nums">{money(Math.max(0, line.qty * line.unitPrice - line.discount), settings.currency)}</td>
-            <td><button type="button" title="Remove item" disabled={(line.refundedQty ?? 0) > 0} onClick={() => setLines((current) => current.filter((_, i) => i !== index))} className="rounded p-1.5 text-slate-500 hover:bg-red-50 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-30"><Trash2 size={15} /></button></td>
-          </tr>)}
-        </tbody>
+
+    <div className="ma-grid" style={{ height: 245, marginBottom: 8 }}>
+      <table style={{ width: '100%', minWidth: 720 }}>
+        <colgroup><col style={{ width: 250 }} /><col style={{ width: 75 }} /><col style={{ width: 120 }} /><col style={{ width: 120 }} /><col style={{ width: 145 }} /><col style={{ width: 70 }} /></colgroup>
+        <thead><tr><th>Item</th><th>Qty</th><th>Unit price</th><th>Line discount</th><th className="r">Line total</th><th>Action</th></tr></thead>
+        <tbody>{lines.map(({ line }, index) => <tr key={`${lines[index].sourceIndex ?? 'new'}-${index}`}>
+          <td><Input value={line.name} onChange={(value) => patchLine(index, { name: value })} width="98%" /></td>
+          <td><Input value={String(line.qty)} onChange={(value) => patchLine(index, { qty: Number(value) })} type="number" width={62} style={{ textAlign: 'right' }} /></td>
+          <td><MoneyInput value={line.unitPrice} currency={settings.currency} onChange={(value) => patchLine(index, { unitPrice: value })} /></td>
+          <td><MoneyInput value={line.discount} currency={settings.currency} onChange={(value) => patchLine(index, { discount: value })} /></td>
+          <td className="r">{money(Math.max(0, line.qty * line.unitPrice - line.discount), settings.currency)}</td>
+          <td><Btn disabled={(line.refundedQty ?? 0) > 0} onClick={() => setLines((current) => current.filter((_, i) => i !== index))}>Remove</Btn></td>
+        </tr>)}</tbody>
       </table>
     </div>
 
-    <div className="mt-4 grid gap-4 md:grid-cols-2">
-      <div className="space-y-3">
-        <label className="block"><span className="label">Receipt discount ({settings.currency})</span><MoneyInput value={discount} currency={settings.currency} onChange={setDiscount} /></label>
-        <label className="block"><span className="label">Reason for correction</span><textarea className="input min-h-20 resize-y" placeholder="Wrong item, incorrect quantity, exchange…" value={reason} onChange={(e) => setReason(e.target.value)} /></label>
-        <label className="flex items-start gap-2 text-xs text-slate-700"><input className="mt-0.5" type="checkbox" checked={restock} onChange={(e) => setRestock(e.target.checked)} /><span><b>Return reduced quantities to stock</b><span className="block text-slate-500">Turn this off for damaged, missing or non-returned items.</span></span></label>
+    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+      <div className="ma-box" style={{ padding: 8 }}>
+        <div className="ma-bold-label" style={{ marginBottom: 6 }}>Correction details</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+          <span className="ma-label">Receipt discount</span>
+          <MoneyInput value={discount} currency={settings.currency} onChange={setDiscount} />
+        </div>
+        <div className="ma-label" style={{ marginBottom: 3 }}>Reason for correction</div>
+        <textarea className="ma-input" value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Wrong item, incorrect quantity, exchange…" style={{ width: '100%', height: 42, padding: 4, resize: 'vertical' }} />
+        <div style={{ marginTop: 7 }}><Check checked={restock} onChange={setRestock}>Return reduced quantities to stock</Check></div>
+        <div className="ma-label" style={{ marginTop: 3, marginLeft: 20 }}>Turn off for damaged, missing or non-returned items.</div>
       </div>
-      <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-        <div className="flex justify-between py-1 text-sm"><span>Previous total</span><b>{money(sale.total, settings.currency)}</b></div>
-        <div className="flex justify-between py-1 text-sm"><span>Corrected total</span><b>{money(totals.total, settings.currency)}</b></div>
-        <div className={`flex items-center justify-between border-t border-slate-200 pt-2 text-sm font-bold ${amountDelta < 0 ? 'text-red-700' : amountDelta > 0 ? 'text-emerald-800' : 'text-slate-700'}`}>
-          <span className="flex items-center gap-1">{amountDelta < 0 ? <ArrowDownRight size={16} /> : amountDelta > 0 ? <ArrowUpRight size={16} /> : null}{amountDelta < 0 ? 'Refund due' : amountDelta > 0 ? 'Additional payment' : 'No payment change'}</span>
+      <div className="ma-box" style={{ padding: 8 }}>
+        <div className="ma-bold-label" style={{ marginBottom: 6 }}>Settlement</div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '2px 0' }}><span>Previous total</span><b>{money(sale.total, settings.currency)}</b></div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, padding: '2px 0' }}><span>Corrected total</span><b>{money(totals.total, settings.currency)}</b></div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, borderTop: '1px solid #c8c8c8', paddingTop: 5, marginTop: 4, fontSize: 12, fontWeight: 'bold', color: amountDelta < 0 ? '#a22' : amountDelta > 0 ? '#286b34' : '#222' }}>
+          <span>{amountDelta < 0 ? <><ArrowDownRight size={13} /> Refund due</> : amountDelta > 0 ? <><ArrowUpRight size={13} /> Additional payment</> : 'No payment change'}</span>
           <span>{money(Math.abs(amountDelta), settings.currency)}</span>
         </div>
-        {amountDelta !== 0 && <label className="mt-3 block"><span className="label">{amountDelta < 0 ? 'Refund / credit adjustment' : 'Collect difference via'}</span><select className="input" value={method} onChange={(e) => setMethod(e.target.value as PaymentMethod)}>
-          {METHODS.filter((option) => option.value !== 'account' || Boolean(sale.customerId)).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-        </select><span className="mt-1 block text-[11px] text-slate-500">{method === 'account' ? `Customer balance ${amountDelta > 0 ? 'increases' : 'decreases'} by ${money(Math.abs(amountDelta), settings.currency)}.` : 'Records the tender adjustment on this receipt.'}</span></label>}
-        {settledInAccount && <div className="mt-3 rounded bg-white px-2.5 py-2 text-[11px] text-slate-600">Existing account payments stay on the customer ledger. Choose “Customer account” above if this price difference also belongs on the account.</div>}
+        {amountDelta !== 0 && <div style={{ marginTop: 7 }}>
+          <div className="ma-label">{amountDelta < 0 ? 'Refund / credit adjustment' : 'Collect difference via'}</div>
+          <Select value={method} onChange={(value) => setMethod(value as PaymentMethod)} width={190} options={METHODS.filter((option) => option.value !== 'account' || Boolean(sale.customerId))} />
+          <span className="ma-label" style={{ display: 'block', marginTop: 4 }}>{method === 'account' ? `Customer balance ${amountDelta > 0 ? 'increases' : 'decreases'} by ${money(Math.abs(amountDelta), settings.currency)}.` : 'Records the tender adjustment on this receipt.'}</span>
+        </div>}
+        {settledInAccount && <div className="ma-label" style={{ marginTop: 7, whiteSpace: 'normal' }}>Existing account payments stay on the customer ledger. Select Customer account if this difference also belongs there.</div>}
       </div>
     </div>
-  </Modal>
+  </Dialog>
 }
 
 function MoneyInput({ value, currency, onChange }: { value: number; currency: string; onChange: (cents: number) => void }) {
-  return <div className="relative"><span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-400">{currency}</span><input className="input w-full pl-12 text-right tabular-nums" type="number" min="0" step="0.01" value={(value / 100).toFixed(2)} onChange={(e) => onChange(Math.max(0, Math.round(Number(e.target.value) * 100)))} /></div>
+  return <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}><span style={{ fontSize: 10, color: '#555' }}>{currency}</span><Input value={(value / 100).toFixed(2)} onChange={(next) => onChange(Math.max(0, Math.round(Number(next) * 100)))} type="number" width={78} style={{ textAlign: 'right' }} /></span>
 }
 
 function FullRefundModal({ sale, currency, vatRate, pricesIncludeVat, saving, onClose, onSubmit }: {
@@ -318,10 +340,12 @@ function FullRefundModal({ sale, currency, vatRate, pricesIncludeVat, saving, on
   const refundGross = refundLines.reduce((sum, line) => sum + line.qty * line.unitPrice - line.discount, 0)
   const cartDiscount = sale.subtotal ? Math.round((sale.discount * refundGross) / sale.subtotal) : 0
   const refundTotal = computeTotals(refundLines, cartDiscount, vatRate, pricesIncludeVat).total
-  return <Modal title={`Full refund · ${sale.receiptNo}`} onClose={onClose} footer={<><button className="btn-ghost" onClick={onClose} disabled={saving}>Cancel</button><button className="btn-danger" onClick={() => onSubmit(method, restock, reason)} disabled={saving || !reason.trim()}><RotateCcw size={15} /> {saving ? 'Processing…' : 'Create refund receipt'}</button></>}>
-    <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-900"><b>This marks the original receipt as refunded and creates a linked negative refund receipt.</b><div className="mt-1 text-xs text-red-800">Both records remain available for audit. Refund amount estimate: {money(refundTotal, currency)}.</div></div>
-    <label className="block"><span className="label">Refund through</span><select className="input" value={method} onChange={(e) => setMethod(e.target.value as PaymentMethod)}>{METHODS.filter((option) => option.value !== 'account' || Boolean(sale.customerId)).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
-    <label className="mt-3 flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={restock} onChange={(e) => setRestock(e.target.checked)} /> Return refunded items to stock</label>
-    <label className="mt-3 block"><span className="label">Reason</span><textarea className="input min-h-20 resize-y" placeholder="Duplicate sale, returned goods, wrong receipt…" value={reason} onChange={(e) => setReason(e.target.value)} /></label>
-  </Modal>
+  return <Dialog title={`Full Refund — ${sale.receiptNo}`} onClose={onClose} width={480} footer={<><Btn onClick={() => onSubmit(method, restock, reason)} disabled={saving || !reason.trim()}><RotateCcw size={13} /> {saving ? 'Processing…' : 'Create refund receipt'}</Btn><Btn onClick={onClose} disabled={saving}>Cancel</Btn></>}>
+    <div className="ma-box" style={{ padding: 8, marginBottom: 10, fontSize: 11 }}><b>This marks the original receipt as refunded and creates a linked negative refund receipt.</b><div style={{ marginTop: 4 }}>Both records remain available for audit. Refund amount estimate: <b>{money(refundTotal, currency)}</b>.</div></div>
+    <div className="ma-label" style={{ marginBottom: 4 }}>Refund through</div>
+    <Select value={method} onChange={(value) => setMethod(value as PaymentMethod)} width={200} options={METHODS.filter((option) => option.value !== 'account' || Boolean(sale.customerId))} />
+    <div style={{ marginTop: 10 }}><Check checked={restock} onChange={setRestock}>Return refunded items to stock</Check></div>
+    <div className="ma-label" style={{ marginTop: 10, marginBottom: 3 }}>Reason</div>
+    <textarea className="ma-input" placeholder="Duplicate sale, returned goods, wrong receipt…" value={reason} onChange={(e) => setReason(e.target.value)} style={{ width: '100%', height: 52, padding: 4, resize: 'vertical' }} />
+  </Dialog>
 }

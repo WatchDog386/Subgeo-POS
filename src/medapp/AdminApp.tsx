@@ -264,7 +264,7 @@ export default function AdminApp() {
               <Route path="/charts" element={<AdminHomePage />} />
               <Route path="/charts/view" element={<ChartsPage />} />
               <Route path="/utilities" element={<Navigate to="/utilities/auto-generate" replace />} />
-              <Route path="/utilities/sales-corrections" element={<Legacy><SalesCorrectionsPage /></Legacy>} />
+              <Route path="/utilities/sales-corrections" element={<SalesCorrectionsPage />} />
               <Route path="/utilities/:slug" element={<UtilityPage />} />
               <Route path="/helpdocs" element={<Navigate to={`/helpdocs/${HELP_DOCS[0].slug}`} replace />} />
               <Route path="/helpdocs/:slug" element={<HelpDocsPage />} />
