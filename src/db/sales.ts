@@ -4,7 +4,7 @@ import { getSettings, nextNumber } from './settings'
 import { logActivity, userName } from './logs'
 import { changeDue, computeTotals, paidAmount } from '../lib/cart'
 import { money } from '../lib/money'
-import type { Payment, Sale, SaleLine } from './types'
+import type { Payment, PaymentMethod, Sale, SaleCorrection, SaleLine } from './types'
 
 export class SaleError extends Error {}
 
@@ -218,6 +218,172 @@ export async function refundSale(saleId: number, req: RefundRequest): Promise<Sa
     userName: await userName(req.userId),
   })
   return refund
+}
+
+export interface SaleCorrectionLine {
+  /** Index in the saved receipt. New lines omit this and start with no refunded quantity. */
+  sourceIndex?: number
+  line: SaleLine
+}
+
+export interface CorrectSaleRequest {
+  lines: SaleCorrectionLine[]
+  discount: number
+  /** Return quantity reductions to stock. Increases always deduct stock. */
+  restockReductions: boolean
+  /** How the difference is settled. Account entries adjust the customer's balance. */
+  settlementMethod: PaymentMethod
+  userId: number
+  reason: string
+}
+
+/**
+ * Correct a saved receipt while keeping a before/after audit record. Quantity
+ * differences update stock and money differences are posted to the chosen
+ * tender or customer account in the same local transaction.
+ */
+export async function correctSale(saleId: number, req: CorrectSaleRequest): Promise<Sale> {
+  const reason = req.reason.trim()
+  if (!reason) throw new SaleError('Enter a reason for this correction')
+  const settings = await getSettings()
+  const editorName = await userName(req.userId)
+
+  const corrected = await db.transaction(
+    'rw',
+    [db.sales, db.products, db.movements, db.customers],
+    async () => {
+      const original = await db.sales.get(saleId)
+      if (!original) throw new SaleError('Sale not found')
+      if (original.refundOf) throw new SaleError('Refund receipts cannot be edited')
+      if (original.status === 'refunded' || original.status === 'voided') {
+        throw new SaleError('A fully refunded or voided sale cannot be edited')
+      }
+      if (!Number.isFinite(req.discount) || req.discount < 0) throw new SaleError('Enter a valid receipt discount')
+
+      const seen = new Set<number>()
+      const nextLines: SaleLine[] = []
+      for (const entry of req.lines) {
+        const { line } = entry
+        if (!line.name.trim()) throw new SaleError('Every sale line needs an item name')
+        if (!Number.isFinite(line.qty) || line.qty <= 0) throw new SaleError(`Enter a quantity above zero for ${line.name}`)
+        if (!Number.isFinite(line.unitPrice) || line.unitPrice < 0) throw new SaleError(`Enter a valid price for ${line.name}`)
+        if (!Number.isFinite(line.discount) || line.discount < 0) throw new SaleError(`Enter a valid discount for ${line.name}`)
+        if (line.discount > line.qty * line.unitPrice) throw new SaleError(`Discount cannot exceed the line total for ${line.name}`)
+
+        if (entry.sourceIndex !== undefined) {
+          const idx = entry.sourceIndex
+          if (!Number.isInteger(idx) || idx < 0 || idx >= original.lines.length || seen.has(idx)) {
+            throw new SaleError('The receipt lines changed. Reload the sale and try again')
+          }
+          seen.add(idx)
+          const previous = original.lines[idx]
+          const refundedQty = previous.refundedQty ?? 0
+          if (line.qty < refundedQty) {
+            throw new SaleError(`Quantity for ${previous.name} cannot be below the ${refundedQty} already refunded`)
+          }
+          nextLines.push({ ...line, name: line.name.trim(), refundedQty: refundedQty || undefined })
+        } else {
+          nextLines.push({ ...line, name: line.name.trim(), refundedQty: undefined })
+        }
+      }
+      if (nextLines.length === 0) throw new SaleError('Keep at least one item, or use the full refund action')
+      for (let i = 0; i < original.lines.length; i++) {
+        if ((original.lines[i].refundedQty ?? 0) > 0 && !seen.has(i)) {
+          throw new SaleError(`Keep ${original.lines[i].name}; it has already been partly refunded`)
+        }
+      }
+
+      const oldQty = new Map<number, number>()
+      const newQty = new Map<number, number>()
+      for (const line of original.lines) {
+        if (line.productId !== undefined) oldQty.set(line.productId, (oldQty.get(line.productId) ?? 0) + line.qty)
+      }
+      for (const line of nextLines) {
+        if (line.productId !== undefined) newQty.set(line.productId, (newQty.get(line.productId) ?? 0) + line.qty)
+      }
+
+      const totals = computeTotals(nextLines, req.discount, settings.vatRate, settings.pricesIncludeVat)
+      const amountDelta = totals.total - original.total
+      if (amountDelta !== 0 && req.settlementMethod === 'account' && !original.customerId) {
+        throw new SaleError('Select a customer before settling this correction to an account')
+      }
+
+      // Check all stock increases before writing anything, then apply each net
+      // product difference once (receipts can contain a product on two lines).
+      const stockChanges: { productId: number; change: number }[] = []
+      const productIds = new Set([...oldQty.keys(), ...newQty.keys()])
+      for (const productId of productIds) {
+        const change = (newQty.get(productId) ?? 0) - (oldQty.get(productId) ?? 0)
+        if (!change) continue
+        const product = await db.products.get(productId)
+        if (!product?.trackStock) continue
+        if (change > 0 && product.stock < change) {
+          throw new SaleError(`Only ${product.stock} ${product.name} in stock; this correction needs ${change}`)
+        }
+        stockChanges.push({ productId, change })
+      }
+
+      let payments = original.payments.map((payment) => ({ ...payment }))
+      if (amountDelta !== 0) {
+        payments = [...payments, { method: req.settlementMethod, amount: amountDelta }]
+        if (req.settlementMethod === 'account' && original.customerId) {
+          const customer = await db.customers.get(original.customerId)
+          if (!customer) throw new SaleError('Customer not found')
+          await db.customers.update(customer.id!, { balance: customer.balance + amountDelta })
+        }
+      }
+
+      const now = Date.now()
+      for (const { productId, change } of stockChanges) {
+        const product = await db.products.get(productId)
+        if (!product) continue
+        await db.products.update(productId, { stock: product.stock - change, updatedAt: now })
+        if (change > 0 || req.restockReductions) {
+          await db.movements.add({
+            productId,
+            change: -change,
+            reason: change > 0 ? 'sale' : 'refund',
+            reference: original.receiptNo,
+            note: `Admin correction: ${reason}`,
+            userId: req.userId,
+            at: now,
+          })
+        }
+      }
+
+      const correction: SaleCorrection = {
+        at: now,
+        userId: req.userId,
+        userName: editorName,
+        reason,
+        previousTotal: original.total,
+        correctedTotal: totals.total,
+        amountDelta,
+        settlementMethod: amountDelta ? req.settlementMethod : undefined,
+        restocked: req.restockReductions,
+        previousLines: original.lines.map((line) => ({ ...line })),
+        correctedLines: nextLines.map((line) => ({ ...line })),
+      }
+      await db.sales.update(saleId, {
+        lines: nextLines,
+        subtotal: totals.subtotal,
+        discount: totals.discount,
+        tax: totals.tax,
+        total: totals.total,
+        payments,
+        change: changeDue(totals.total, payments),
+        corrections: [...(original.corrections ?? []), correction],
+      })
+      return (await db.sales.get(saleId))!
+    },
+  )
+
+  await logActivity('sale', `Corrected sale ${corrected.receiptNo}`, {
+    detail: `${reason} · ${money(corrected.total - (corrected.corrections?.at(-1)?.amountDelta ?? 0), settings.currency)} → ${money(corrected.total, settings.currency)}`,
+    userId: req.userId,
+    userName: editorName,
+  })
+  return corrected
 }
 
 export async function adjustStock(

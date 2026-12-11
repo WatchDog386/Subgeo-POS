@@ -172,6 +172,21 @@ export interface SaleLine {
 
 export type SaleStatus = 'completed' | 'refunded' | 'partially_refunded' | 'voided'
 
+/** Audit snapshot of a manager or owner correcting a saved sale. */
+export interface SaleCorrection {
+  at: number
+  userId: number
+  userName?: string
+  reason: string
+  previousTotal: number
+  correctedTotal: number
+  amountDelta: number
+  settlementMethod?: PaymentMethod
+  restocked: boolean
+  previousLines: SaleLine[]
+  correctedLines: SaleLine[]
+}
+
 export interface Sale {
   id?: number
   receiptNo: string
@@ -201,6 +216,8 @@ export interface Sale {
   /** Service Request/Bill: the bill is filed under its service number, e.g. SER-BILL-3-26. */
   serviceBill?: boolean
   docLabel?: string
+  /** Immutable history entries appended whenever an admin corrects this sale. */
+  corrections?: SaleCorrection[]
 }
 
 export interface ParkedSale {

@@ -77,6 +77,7 @@ export const ADMIN_REPORT_ITEMS: MenuItem[] = REPORT_ITEMS
 /** Utilities sidebar: cashier list + the three admin-only screens appended. */
 export const ADMIN_UTILITY_ITEMS: MenuItem[] = [
   { slug: 'chemists', label: 'Chemists (Branches)' },
+  { slug: 'sales-corrections', label: 'Sales Corrections' },
   ...UTILITY_ITEMS,
   { slug: 'role-wise-transaction-process', label: 'Role Wise Transaction Process' },
   { slug: 'tally-to-n360i', label: 'Tally to N360i' },
@@ -125,6 +126,7 @@ export const ADMIN_TRANSACTIONS: Transaction[] = [
   A('', 'Consult', '/service'),
   A('', 'Medicine Issue Note', '/sell'),
   A('', 'Medicine Returns', '/sales'),
+  A('ADMINISTRATION', 'Sales Corrections', '/utilities/sales-corrections', 'Search receipts by cashier and date, correct item quantities or prices, and issue audited refunds'),
   A('', 'Miscellanious', '/sell'),
   A('STORES', 'Movie Issue', '/inventory'),
   A('', 'Movie Request', '/purchasing'),
