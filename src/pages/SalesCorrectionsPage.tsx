@@ -112,17 +112,11 @@ export default function SalesCorrectionsPage() {
   }
 
   return (
-    <div className="mx-auto max-w-[1600px] space-y-4 p-4 lg:p-6">
+    <div className="p-4 lg:p-6">
       <PageHeader
         title="Sales corrections"
-        subtitle="Find a receipt by cashier, date or item. Corrections update stock and settlement records and keep an audit history."
+        subtitle={`${rows.length} receipts · net ${money(netTotal, settings.currency)} · filter by cashier, date, customer or item`}
       />
-
-      <section className="grid grid-cols-1 gap-3 sm:grid-cols-3" aria-label="Sales totals">
-        <Metric label="Receipts shown" value={rows.length.toLocaleString('en-KE')} detail={range === 'custom' ? 'Selected dates' : DATE_RANGES[range]} />
-        <Metric label="Net sales shown" value={money(netTotal, settings.currency)} detail="After recorded receipt corrections" />
-        <Metric label="Staff represented" value={new Set(rows.map((sale) => sale.userId)).size.toLocaleString('en-KE')} detail={staffId === 'all' ? 'All cashiers' : staffNames[Number(staffId)] ?? 'Selected cashier'} />
-      </section>
 
       <ListPanel
         title="Receipt register"
@@ -149,33 +143,31 @@ export default function SalesCorrectionsPage() {
         }
         footer={<><span>Showing <strong>{rows.length}</strong> of {originalSales.length} sales</span><span className="text-xs text-slate-500">Refund receipts stay linked to their original sale</span></>}
       >
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[980px]">
-            <thead className="table-head">
-              <tr><th>Receipt</th><th>Date & time</th><th>Cashier</th><th>Customer</th><th>Items</th><th>Status</th><th className="text-right">Total</th><th className="text-right">Actions</th></tr>
-            </thead>
-            <tbody>
-              {rows.map((sale) => {
-                const canEdit = sale.status !== 'refunded' && sale.status !== 'voided'
-                return <tr key={sale.id} className="table-row">
-                  <td className="font-mono font-semibold">{sale.receiptNo}{(sale.corrections?.length ?? 0) > 0 && <span className="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-sans font-bold text-amber-800">EDITED</span>}</td>
-                  <td>{new Date(sale.createdAt).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' })}</td>
-                  <td className="font-medium">{staffNames[sale.userId] ?? 'Unknown staff'}</td>
-                  <td>{customerNames[sale.customerId ?? -1] ?? <span className="text-slate-400">Walk-in</span>}</td>
-                  <td className="max-w-[260px] truncate">{sale.lines.map((line) => `${line.qty} × ${line.name}`).join(', ')}</td>
-                  <td><Badge tone={STATUS_TONE[sale.status]}>{sale.status.replace('_', ' ')}</Badge></td>
-                  <td className={`text-right font-semibold tabular-nums ${sale.total < 0 ? 'text-red-600' : ''}`}>{money(sale.total, settings.currency)}</td>
-                  <td className="text-right">
-                    <div className="inline-flex gap-1.5">
-                      <button className="btn-ghost h-8 px-2.5 text-xs" disabled={!canEdit} onClick={() => setEditing(sale)} title={canEdit ? 'Edit receipt items and settlement' : 'This sale cannot be edited'}><Pencil size={14} /> Edit</button>
-                      <button className="btn-ghost h-8 px-2.5 text-xs text-red-700 hover:bg-red-50" disabled={!canEdit || sale.lines.every((line) => line.qty <= (line.refundedQty ?? 0))} onClick={() => setRefunding(sale)} title="Create a full refund receipt"><Trash2 size={14} /> Void</button>
-                    </div>
-                  </td>
-                </tr>
-              })}
-            </tbody>
-          </table>
-        </div>
+        <table className="w-full min-w-[980px]">
+          <thead className="table-head">
+            <tr><th>Receipt</th><th>Date & time</th><th>Cashier</th><th>Customer</th><th>Items</th><th>Status</th><th className="text-right">Total</th><th className="text-right">Actions</th></tr>
+          </thead>
+          <tbody>
+            {rows.map((sale) => {
+              const canEdit = sale.status !== 'refunded' && sale.status !== 'voided'
+              return <tr key={sale.id} className="table-row">
+                <td className="font-mono font-semibold">{sale.receiptNo}{(sale.corrections?.length ?? 0) > 0 && <span className="ml-1.5 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-sans font-bold text-amber-800">EDITED</span>}</td>
+                <td>{new Date(sale.createdAt).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' })}</td>
+                <td className="font-medium">{staffNames[sale.userId] ?? 'Unknown staff'}</td>
+                <td>{customerNames[sale.customerId ?? -1] ?? <span className="text-slate-400">Walk-in</span>}</td>
+                <td className="max-w-[260px] truncate">{sale.lines.map((line) => `${line.qty} × ${line.name}`).join(', ')}</td>
+                <td><Badge tone={STATUS_TONE[sale.status]}>{sale.status.replace('_', ' ')}</Badge></td>
+                <td className={`text-right font-semibold tabular-nums ${sale.total < 0 ? 'text-red-600' : ''}`}>{money(sale.total, settings.currency)}</td>
+                <td className="text-right">
+                  <div className="inline-flex gap-1.5">
+                    <button className="btn-ghost h-8 px-2.5 text-xs" disabled={!canEdit} onClick={() => setEditing(sale)} title={canEdit ? 'Edit receipt items and settlement' : 'This sale cannot be edited'}><Pencil size={14} /> Edit</button>
+                    <button className="btn-danger h-8 px-2.5 text-xs" disabled={!canEdit || sale.lines.every((line) => line.qty <= (line.refundedQty ?? 0))} onClick={() => setRefunding(sale)} title="Create a full refund receipt"><Trash2 size={14} /> Void</button>
+                  </div>
+                </td>
+              </tr>
+            })}
+          </tbody>
+        </table>
         {rows.length === 0 && <Empty>No sales match these filters.</Empty>}
       </ListPanel>
 
@@ -191,10 +183,6 @@ export default function SalesCorrectionsPage() {
       {refunding && <FullRefundModal sale={refunding} currency={settings.currency} vatRate={settings.vatRate} pricesIncludeVat={settings.pricesIncludeVat} saving={saving} onClose={() => setRefunding(null)} onSubmit={(method, restock, reason) => void completeRefund(refunding, method, restock, reason)} />}
     </div>
   )
-}
-
-function Metric({ label, value, detail }: { label: string; value: string; detail: string }) {
-  return <div className="rounded-xl border border-mc-line bg-white px-4 py-3 shadow-sm"><div className="text-[10px] font-semibold uppercase tracking-[0.1em] text-mc-muted">{label}</div><div className="mt-1 text-xl font-bold tabular-nums text-mc-ink">{value}</div><div className="mt-0.5 truncate text-xs text-mc-muted">{detail}</div></div>
 }
 
 function SaleEditor({ sale, products, userName, saving, onClose, onSave }: {
